@@ -1,0 +1,44 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "agentnet"
+description = "AI-agent management layer for a Rust proof-of-authority ledger."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
+
+[project.scripts]
+agentnet-sim = "agentnet.sim:main"
+
+[tool.maturin]
+manifest-path = "crates/chain-py/Cargo.toml"
+python-source = "python"
+module-name = "agentnet._chain"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["python/agentnet"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["agentnet"]
