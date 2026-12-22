@@ -1,0 +1,101 @@
+//! `agentnet-node`: run one node of a local development network.
+//!
+//! Keys come from labels (`--validators v0,v1,v2 --key v0`), which is only
+//! safe for local testing: anyone who knows a label can sign with it.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use chain_core::{GenesisConfig, Keypair};
+use chain_node::{Node, NodeConfig};
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(version, about = "Run an agentnet development node")]
+struct Args {
+    /// Address to listen on for peers.
+    #[arg(long, default_value = "127.0.0.1:7000")]
+    listen: SocketAddr,
+    /// Peer to dial; repeat for several.
+    #[arg(long = "peer")]
+    peers: Vec<SocketAddr>,
+    /// Comma-separated validator labels, in schedule order. Must be the same
+    /// on every node.
+    #[arg(long, value_delimiter = ',', default_value = "v0,v1,v2")]
+    validators: Vec<String>,
+    /// Label of this node's validator key. Omit to run a non-validating node.
+    #[arg(long)]
+    key: Option<String>,
+    /// Genesis balance as LABEL=AMOUNT; repeat for several.
+    #[arg(long = "alloc", default_values_t = ["alice=1000000".to_string()])]
+    allocs: Vec<String>,
+    #[arg(long, default_value_t = 1_000)]
+    slot_ms: u64,
+    #[arg(long, default_value_t = 1)]
+    fee_floor: u64,
+    /// Seconds between metrics log lines; 0 turns them off.
+    #[arg(long, default_value_t = 10)]
+    metrics_every: u64,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let args = Args::parse();
+
+    if let Some(k) = &args.key {
+        if !args.validators.contains(k) {
+            bail!("--key {k} is not in --validators");
+        }
+    }
+    let validators = args
+        .validators
+        .iter()
+        .map(|l| Keypair::insecure_from_label(l).address())
+        .collect();
+    let allocations = args
+        .allocs
+        .iter()
+        .map(|a| {
+            let (label, amount) = a.split_once('=').context("--alloc must be LABEL=AMOUNT")?;
+            Ok((
+                Keypair::insecure_from_label(label).address(),
+                amount.parse()?,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut genesis = GenesisConfig::new(validators, allocations);
+    genesis.fee_floor = args.fee_floor;
+
+    let mut cfg = NodeConfig::new(args.listen, genesis);
+    cfg.peers = args.peers;
+    cfg.validator = args.key.as_deref().map(Keypair::insecure_from_label);
+    cfg.slot = Duration::from_millis(args.slot_ms);
+    let node = Node::start(cfg).await?;
+
+    if args.metrics_every > 0 {
+        let mut tick = tokio::time::interval(Duration::from_secs(args.metrics_every));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let m = node.metrics();
+                    tracing::info!(
+                        height = m.height,
+                        peers = node.peer_count(),
+                        mempool = m.mempool_size,
+                        next = %m.next_proposer,
+                        "status"
+                    );
+                }
+                _ = tokio::signal::ctrl_c() => break,
+            }
+        }
+    } else {
+        tokio::signal::ctrl_c().await?;
+    }
+    Ok(())
+}
