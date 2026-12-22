@@ -1,5 +1,7 @@
 # Kiến trúc hệ thống agentnet
 
+*Tiếng Việt · [English](ARCHITECTURE.en.md)*
+
 Tài liệu này mô tả toàn bộ kiến trúc của Full_Implementation_Pack: một sổ cái
 blockchain viết bằng Rust, mạng ngang hàng (p2p) giữa các node, và lớp quản
 lý mạng bằng tác tử AI viết bằng Python. Mọi con số và tên trong tài liệu khớp

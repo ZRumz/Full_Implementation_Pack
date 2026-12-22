@@ -25,7 +25,7 @@ call into the ledger through a PyO3 extension.
 
 ## Layout
 
-The full architecture document (in Vietnamese) is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The full architecture document is in [English](docs/ARCHITECTURE.en.md) and [Vietnamese](docs/ARCHITECTURE.md).
 
 
 | Path | What it is |
