@@ -25,6 +25,9 @@ call into the ledger through a PyO3 extension.
 
 ## Layout
 
+The full architecture document (in Vietnamese) is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+
 | Path | What it is |
 | --- | --- |
 | `crates/chain-core` | Ledger library: transactions, blocks, Merkle roots, accounts, mempool, validator schedule, block import rules. No I/O. |
