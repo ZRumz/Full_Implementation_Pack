@@ -7,7 +7,9 @@ use crate::block::{gov_root, tx_root, Block, BlockHeader, BlockTemplate};
 use crate::consensus::ValidatorSet;
 use crate::crypto::{Address, Hash, Keypair};
 use crate::error::{ChainError, Result};
-use crate::governance::{votes_needed, GovAction, GovEvent, GovVote, Governance, MAX_BLOCK_VOTES};
+use crate::governance::{
+    check_vote, votes_needed, GovAction, GovEvent, GovVote, Governance, MAX_BLOCK_VOTES,
+};
 use crate::mempool::Mempool;
 use crate::state::Ledger;
 use crate::tx::Transaction;
@@ -261,7 +263,17 @@ impl Chain {
         self.mempool.insert(tx, floor)
     }
 
+    /// Add a vote to the pool if it could go into the next block: signed
+    /// by a current validator, live, within the TTL limit, and not already
+    /// recorded on chain.
     pub fn submit_vote(&mut self, vote: GovVote) -> Result<Hash> {
+        let s = self.state();
+        check_vote(&vote, &s.validators, self.height() + 1)?;
+        if s.governance
+            .has_vote(&vote.action, &vote.voter, vote.expires_at)
+        {
+            return Err(ChainError::DuplicateVote);
+        }
         self.mempool.insert_vote(vote)
     }
 
@@ -813,6 +825,72 @@ mod tests {
                 .submit_transaction(Transaction::new_signed(&n.alice, n.bob, 1, 1, 0)),
             Err(ChainError::FeeTooLow { .. })
         ));
+    }
+
+    #[test]
+    fn vote_pool_refuses_votes_that_could_never_be_included() {
+        let mut n = net();
+        let act = GovAction::SetFeeFloor { floor: 7 };
+        let outsider = Keypair::insecure_from_label("outsider");
+        assert!(matches!(
+            n.chain
+                .submit_vote(GovVote::new_signed(&outsider, act.clone(), 10)),
+            Err(ChainError::NotValidator(_))
+        ));
+        n.produce(1);
+        n.produce(2);
+        assert!(matches!(
+            n.chain
+                .submit_vote(GovVote::new_signed(&n.vals[0], act.clone(), 2)),
+            Err(ChainError::VoteExpired { .. })
+        ));
+        assert!(matches!(
+            n.chain
+                .submit_vote(GovVote::new_signed(&n.vals[0], act.clone(), 10_000)),
+            Err(ChainError::VoteTtlTooLong { .. })
+        ));
+        // once a vote is on chain, the same vote is redundant
+        n.chain
+            .submit_vote(GovVote::new_signed(&n.vals[0], act.clone(), 10))
+            .unwrap();
+        n.produce(3);
+        assert_eq!(
+            n.chain
+                .submit_vote(GovVote::new_signed(&n.vals[0], act, 10)),
+            Err(ChainError::DuplicateVote)
+        );
+        assert_eq!(n.chain.mempool().vote_count(), 0);
+    }
+
+    #[test]
+    fn votes_from_a_removed_validator_are_evicted() {
+        let mut n = net_with(4);
+        let victim = n.vals[3].address();
+        let late = GovVote::new_signed(&n.vals[3], GovAction::SetFeeFloor { floor: 9 }, 50);
+        n.chain.submit_vote(late).unwrap();
+        // the victim's vote alone is no majority; three others remove it
+        let rm = GovAction::RemoveValidator { address: victim };
+        for kp in &n.vals[..3] {
+            n.chain
+                .submit_vote(GovVote::new_signed(kp, rm.clone(), 50))
+                .unwrap();
+        }
+        let mut slot = 1;
+        while n.chain.validators().contains(&victim) {
+            if n.chain.slot_owner(slot) != victim {
+                n.produce(slot);
+            }
+            slot += 1;
+        }
+        // any vote still pooled from the victim is dropped at the next block
+        loop {
+            if n.chain.slot_owner(slot) != victim {
+                break;
+            }
+            slot += 1;
+        }
+        n.produce(slot);
+        assert_eq!(n.chain.mempool().vote_count(), 0);
     }
 
     #[test]

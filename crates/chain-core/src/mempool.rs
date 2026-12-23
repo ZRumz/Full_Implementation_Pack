@@ -73,6 +73,9 @@ impl Mempool {
 
     /// Admit a vote with a valid signature. Whether the voter is a validator
     /// and the vote still live is checked at block assembly.
+    /// Add a vote to the pool. Only the signature is checked here: callers
+    /// with chain state (`Chain::submit_vote`) also check that the voter is
+    /// a validator and the vote is live, so outsiders cannot fill the pool.
     pub fn insert_vote(&mut self, vote: GovVote) -> Result<Hash> {
         vote.verify_signature()?;
         let id = vote.id();
@@ -149,11 +152,17 @@ impl Mempool {
         let mut best: BTreeMap<(Hash, Address), (&GovVote, Hash)> = BTreeMap::new();
         let mut stale = Vec::new();
         for (id, v) in &self.votes {
-            if v.expires_at < height || gov.has_vote(&v.action, &v.voter, v.expires_at) {
+            // Votes that can never be included again are evicted, so the
+            // pool cannot fill up with dead entries: expired, already on
+            // chain, or from an address that is no longer a validator.
+            if v.expires_at < height
+                || gov.has_vote(&v.action, &v.voter, v.expires_at)
+                || !validators.contains(&v.voter)
+            {
                 stale.push(*id);
                 continue;
             }
-            if !validators.contains(&v.voter) || v.expires_at > height + MAX_VOTE_TTL {
+            if v.expires_at > height + MAX_VOTE_TTL {
                 continue;
             }
             let key = (v.action.id(), v.voter);
@@ -238,13 +247,14 @@ mod tests {
         let expired = m
             .insert_vote(GovVote::new_signed(&v, act.clone(), 1))
             .unwrap();
-        m.insert_vote(GovVote::new_signed(&outsider, act, 9))
+        let outsider_vote = m
+            .insert_vote(GovVote::new_signed(&outsider, act, 9))
             .unwrap();
         let (picked, mut stale) = m.select_votes(&Governance::default(), &vals, 3, 10);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].expires_at, 9);
         stale.sort();
-        let mut want = vec![short, expired];
+        let mut want = vec![short, expired, outsider_vote];
         want.sort();
         assert_eq!(stale, want);
     }

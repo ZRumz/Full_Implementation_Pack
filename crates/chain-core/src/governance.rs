@@ -127,6 +127,26 @@ pub fn votes_needed(n: usize) -> usize {
     n / 2 + 1
 }
 
+/// Whether `v` may be included in a block at `height` whose parent's
+/// validator set is `validators`: valid signature, voter is a validator, not
+/// expired, and not live further ahead than `MAX_VOTE_TTL`.
+pub fn check_vote(v: &GovVote, validators: &ValidatorSet, height: u64) -> Result<()> {
+    v.verify_signature()?;
+    if !validators.contains(&v.voter) {
+        return Err(ChainError::NotValidator(v.voter.to_hex()));
+    }
+    if v.expires_at < height {
+        return Err(ChainError::VoteExpired {
+            expires_at: v.expires_at,
+            height,
+        });
+    }
+    if v.expires_at > height + MAX_VOTE_TTL {
+        return Err(ChainError::VoteTtlTooLong { max: MAX_VOTE_TTL });
+    }
+    Ok(())
+}
+
 impl Governance {
     pub fn pending(&self) -> impl Iterator<Item = &Proposal> {
         self.pending.values()
@@ -161,19 +181,7 @@ impl Governance {
         }
         let mut in_block = BTreeSet::new();
         for v in votes {
-            v.verify_signature()?;
-            if !validators.contains(&v.voter) {
-                return Err(ChainError::NotValidator(v.voter.to_hex()));
-            }
-            if v.expires_at < height {
-                return Err(ChainError::VoteExpired {
-                    expires_at: v.expires_at,
-                    height,
-                });
-            }
-            if v.expires_at > height + MAX_VOTE_TTL {
-                return Err(ChainError::VoteTtlTooLong { max: MAX_VOTE_TTL });
-            }
+            check_vote(v, validators, height)?;
             let id = v.action.id();
             if !in_block.insert((id, v.voter)) {
                 return Err(ChainError::DuplicateVote);

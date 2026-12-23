@@ -363,7 +363,12 @@ impl Shared {
         let res = self.chain().submit_transaction(tx.clone());
         match &res {
             Ok(_) => self.broadcast(Message::Tx { tx }, from),
-            Err(e) => debug!(error = %e, "rejected transaction"),
+            Err(e) => {
+                // Forget it, so it can be taken later if the reason was
+                // temporary (a full mempool, a fee floor that comes down).
+                self.seen().remove(&id);
+                debug!(error = %e, "rejected transaction");
+            }
         }
         res
     }
@@ -376,7 +381,10 @@ impl Shared {
         let res = self.chain().submit_vote(vote.clone());
         match &res {
             Ok(_) => self.broadcast(Message::Vote { vote }, from),
-            Err(e) => debug!(error = %e, "rejected vote"),
+            Err(e) => {
+                self.seen().remove(&id);
+                debug!(error = %e, "rejected vote");
+            }
         }
         res
     }
