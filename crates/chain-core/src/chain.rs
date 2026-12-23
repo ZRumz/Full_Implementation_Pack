@@ -31,6 +31,17 @@ impl GenesisConfig {
             fee_floor: 1,
         }
     }
+
+    /// Hash of the configuration's canonical JSON. Allocations are sorted
+    /// first so their order does not matter.
+    pub fn commitment(&self) -> Hash {
+        let mut canonical = self.clone();
+        canonical.allocations.sort();
+        let json = serde_json::to_vec(&canonical).expect("genesis config serializes");
+        let mut bytes = b"agentnet/genesis/v1".to_vec();
+        bytes.extend_from_slice(&json);
+        Hash::digest(&bytes)
+    }
 }
 
 /// A snapshot of chain health, the main input to the management agents.
@@ -46,6 +57,9 @@ pub struct ChainMetrics {
     pub validators: Vec<Address>,
     pub next_proposer: Address,
     pub blocks_by_proposer: BTreeMap<Address, u64>,
+    /// Sent as a decimal string: JSON numbers above 2^53 lose precision in
+    /// many decoders, and serde's tagged enums cannot carry `u128`.
+    #[serde(with = "u128_string")]
     pub total_supply: u128,
 }
 
@@ -61,11 +75,16 @@ pub struct Chain {
 }
 
 impl Chain {
-    pub fn new(cfg: GenesisConfig) -> Result<Self> {
+    pub fn new(mut cfg: GenesisConfig) -> Result<Self> {
+        cfg.allocations.sort();
+        let commitment = cfg.commitment();
         let validators = ValidatorSet::new(cfg.validators)?;
         let header = BlockHeader {
             height: 0,
-            parent: Hash::ZERO,
+            // The genesis block has no parent; this field commits to the
+            // whole genesis configuration instead, so two nodes share a
+            // genesis hash only if they start from identical state.
+            parent: commitment,
             timestamp_ms: cfg.timestamp_ms,
             tx_root: merkle_root(&[]),
             proposer: validators.proposer_for(0),
@@ -218,6 +237,20 @@ impl Chain {
     }
 }
 
+mod u128_string {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &u128, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&v.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +332,31 @@ mod tests {
         let b = Block::new_signed(&n.vals[1], 1, n.chain.tip().hash(), 1, vec![ok, overspend]);
         assert!(n.chain.import_block(b).is_err());
         assert_eq!(n.chain.ledger().account(&n.alice.address()).balance, 1_000);
+    }
+
+    #[test]
+    fn genesis_hash_commits_to_the_whole_config() {
+        let v = Keypair::insecure_from_label("v").address();
+        let a = Keypair::insecure_from_label("a").address();
+        let b = Keypair::insecure_from_label("b").address();
+        let hash = |cfg: GenesisConfig| Chain::new(cfg).unwrap().tip().hash();
+        let base = GenesisConfig::new(vec![v], vec![(a, 1), (b, 2)]);
+        let reordered = GenesisConfig::new(vec![v], vec![(b, 2), (a, 1)]);
+        let changed = GenesisConfig::new(vec![v], vec![(a, 1), (b, 3)]);
+        assert_eq!(hash(base.clone()), hash(reordered));
+        assert_ne!(hash(base.clone()), hash(changed));
+        let mut bigger_blocks = base.clone();
+        bigger_blocks.max_block_txs += 1;
+        assert_ne!(hash(base), hash(bigger_blocks));
+    }
+
+    #[test]
+    fn metrics_json_round_trip() {
+        let n = net();
+        let m = n.chain.metrics();
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""total_supply":"1000""#));
+        assert_eq!(serde_json::from_str::<ChainMetrics>(&json).unwrap(), m);
     }
 
     #[test]

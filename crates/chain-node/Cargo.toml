@@ -1,0 +1,21 @@
+[package]
+name = "chain-node"
+description = "Peer-to-peer node: TCP gossip of transactions and blocks, block sync and block production."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agentnet-node"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chain-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

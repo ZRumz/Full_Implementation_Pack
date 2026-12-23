@@ -41,5 +41,7 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy
+      - name: Build the node binary for the live-node test
+        run: cargo build -p chain-node
       - run: pytest -q
       - run: python -m agentnet.sim --ticks 30

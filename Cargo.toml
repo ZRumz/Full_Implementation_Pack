@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/chain-core", "crates/chain-py"]
+members = ["crates/chain-core", "crates/chain-node", "crates/chain-py"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,4 +16,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
