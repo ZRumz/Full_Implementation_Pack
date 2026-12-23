@@ -121,3 +121,60 @@ async fn metrics_without_handshake_and_gossip_before_hello_is_refused() {
     assert!(read_message(&mut s).await.is_err());
     assert_eq!(a.metrics().mempool_size, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_info_and_blocks_without_handshake() {
+    let alice = Keypair::insecure_from_label("alice");
+    let g = genesis(&alice);
+    let a = start(&g, Some("v0"), vec![]).await;
+    let b = start(&g, None, vec![a.local_addr()]).await;
+    wait_for("peers", || a.peer_count() == 1 && b.peer_count() == 1).await;
+
+    let mut s = TcpStream::connect(a.local_addr()).await.unwrap();
+    write_message(&mut s, &Message::GetNodeInfo).await.unwrap();
+    assert!(matches!(
+        read_message(&mut s).await.unwrap(),
+        Message::Hello { .. }
+    ));
+    match read_message(&mut s).await.unwrap() {
+        Message::NodeInfo { info } => {
+            assert_eq!(
+                info.validator,
+                Some(Keypair::insecure_from_label("v0").address())
+            );
+            assert_eq!(info.peers.len(), 1);
+            assert_eq!(info.slot_ms, SLOT.as_millis() as u64);
+            assert_eq!(info.genesis, a.with_chain(|ch| ch.block(0).unwrap().hash()));
+        }
+        other => panic!("expected node info, got {other:?}"),
+    }
+    // the monitoring connection did not join as a peer
+    assert_eq!(a.peer_count(), 1);
+    assert_eq!(b.info().validator, None);
+
+    write_message(&mut s, &Message::GetBlocks { from: 0, limit: 2 })
+        .await
+        .unwrap();
+    match read_message(&mut s).await.unwrap() {
+        Message::Blocks { blocks } => {
+            assert!(!blocks.is_empty() && blocks.len() <= 2);
+            assert_eq!(blocks[0].header.height, 0);
+        }
+        other => panic!("expected blocks, got {other:?}"),
+    }
+    assert_eq!(a.peer_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_given_by_host_name_connect() {
+    let alice = Keypair::insecure_from_label("alice");
+    let g = genesis(&alice);
+    let a = start(&g, None, vec![]).await;
+    let mut cfg = NodeConfig::new(any_port(), g.clone());
+    cfg.peer_hosts = vec![format!("localhost:{}", a.local_addr().port())];
+    let b = Node::start(cfg).await.unwrap();
+    wait_for("peer by name", || {
+        a.peer_count() == 1 && b.peer_count() == 1
+    })
+    .await;
+}

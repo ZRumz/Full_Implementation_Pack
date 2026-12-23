@@ -1,15 +1,18 @@
 """Talk to a running ``agentnet-node`` over its peer protocol.
 
 Frames are a 4-byte big-endian length followed by a JSON message tagged with
-``"type"``. Monitoring clients may send ``get_metrics`` without joining as a
+``"type"``. Monitoring clients may send the read-only requests
+``get_metrics``, ``get_node_info`` and ``get_blocks`` without joining as a
 peer.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import struct
+from dataclasses import dataclass
 from typing import Any
 
 from agentnet.actions import Action
@@ -49,22 +52,80 @@ def read_frame(sock: socket.socket) -> dict[str, Any]:
     return msg
 
 
+@dataclass(frozen=True)
+class NodeInfo:
+    """What one node says about itself, mirroring ``chain_node::NodeInfo``.
+
+    It describes that node only; nothing in it has gone through consensus.
+    """
+
+    protocol_version: int
+    genesis: str
+    validator: str | None
+    peers: tuple[str, ...]
+    best_peer_height: int
+    slot_ms: int
+    started_ms: int
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> NodeInfo:
+        validator = d.get("validator")
+        return cls(
+            protocol_version=int(d["protocol_version"]),
+            genesis=str(d["genesis"]),
+            validator=None if validator is None else str(validator),
+            peers=tuple(str(p) for p in d["peers"]),
+            best_peer_height=int(d["best_peer_height"]),
+            slot_ms=int(d["slot_ms"]),
+            started_ms=int(d["started_ms"]),
+        )
+
+
+def block_hash(header: dict[str, Any]) -> str:
+    """Hash of a block header, as ``chain_core::BlockHeader::hash`` computes it."""
+    data = b"".join(
+        [
+            b"agentnet/block/v1",
+            int(header["height"]).to_bytes(8, "big"),
+            bytes.fromhex(header["parent"]),
+            int(header["timestamp_ms"]).to_bytes(8, "big"),
+            bytes.fromhex(header["tx_root"]),
+            bytes.fromhex(header["proposer"]),
+        ]
+    )
+    return hashlib.sha256(data).hexdigest()
+
+
 class NodeClient:
-    """Read-only client for one node."""
+    """Read-only client for one node. It never joins the network as a peer."""
 
     def __init__(self, host: str, port: int, timeout: float = 5.0) -> None:
         self.address = (host, port)
         self.timeout = timeout
 
-    def metrics(self) -> ChainMetrics:
+    def _request(self, msg: dict[str, Any], reply_type: str) -> dict[str, Any]:
         with socket.create_connection(self.address, timeout=self.timeout) as sock:
-            sock.sendall(encode_frame({"type": "get_metrics"}))
-            # The node opens with its own Hello; skip anything before Metrics.
+            sock.sendall(encode_frame(msg))
+            # The node opens with its own Hello; skip anything before the reply.
             for _ in range(8):
-                msg = read_frame(sock)
-                if msg["type"] == "metrics":
-                    return ChainMetrics.from_dict(msg["metrics"])
-        raise ProtocolError("node did not answer with metrics")
+                reply = read_frame(sock)
+                if reply["type"] == reply_type:
+                    return reply
+        raise ProtocolError(f"node did not answer with {reply_type}")
+
+    def metrics(self) -> ChainMetrics:
+        return ChainMetrics.from_dict(self._request({"type": "get_metrics"}, "metrics")["metrics"])
+
+    def node_info(self) -> NodeInfo:
+        return NodeInfo.from_dict(self._request({"type": "get_node_info"}, "node_info")["info"])
+
+    def blocks(self, start: int, limit: int) -> list[dict[str, Any]]:
+        """Blocks from height ``start``, at most ``limit`` (the node caps it at 128)."""
+        reply = self._request({"type": "get_blocks", "from": start, "limit": limit}, "blocks")
+        blocks = reply["blocks"]
+        if not isinstance(blocks, list):
+            raise ProtocolError("malformed blocks reply")
+        return blocks
 
 
 class ObserverAdapter:

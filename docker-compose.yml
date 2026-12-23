@@ -1,0 +1,56 @@
+# Local development network: three validators, one following node and the
+# operator console.
+#
+#   docker compose up --build -d
+#   open http://127.0.0.1:8080
+#
+# The nodes talk on a private network and publish no ports. The console is
+# published on 127.0.0.1 only: it has no login yet (see docs).
+#
+# Every node must get the same --validators and --alloc, since they make up
+# the genesis. Validator keys come from labels (v0, v1, v2), which is only
+# safe for local testing.
+
+x-node: &node
+  build:
+    context: .
+    dockerfile: docker/node.Dockerfile
+  image: agentnet-node:dev
+  restart: unless-stopped
+  environment:
+    RUST_LOG: info
+  networks: [chain]
+
+services:
+  node-0:
+    <<: *node
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v0"]
+  node-1:
+    <<: *node
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v1", "--peer", "node-0:7000"]
+  node-2:
+    <<: *node
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v2", "--peer", "node-1:7000", "--peer", "node-0:7000"]
+  follower:
+    <<: *node
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--peer", "node-2:7000"]
+
+  console:
+    build:
+      context: .
+      dockerfile: docker/console.Dockerfile
+    image: agentnet-console:dev
+    restart: unless-stopped
+    environment:
+      CONSOLE_NODES: node-0=node-0:7000,node-1=node-1:7000,node-2=node-2:7000,follower=follower:7000
+      CONSOLE_POLL_MS: "2000"
+      # Shown on the console only; the number of approver signatures is
+      # still an open decision (ARCH-BASELINE-002, 17.3).
+      CONSOLE_APPROVALS: 2-of-3
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks: [chain]
+    depends_on: [node-0, node-1, node-2, follower]
+
+networks:
+  chain: {}

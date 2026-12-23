@@ -1,0 +1,327 @@
+"""Tests for the read-only operator console (``agentnet.console``)."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import pytest
+
+from agentnet.console.server import ConsoleServer
+from agentnet.console.state import (
+    Approvals,
+    Collector,
+    ConsoleConfig,
+    NodeTarget,
+    summarize_block,
+    tx_id,
+)
+from agentnet.metrics import ChainMetrics
+from agentnet.net import NodeClient, NodeInfo, block_hash
+
+VALS = ("aa" * 32, "bb" * 32, "cc" * 32)
+GENESIS = "11" * 32
+NOW = 1_000_000
+
+
+def _metrics(height: int = 10, tip_ms: int = NOW, tip: str = "77" * 32, **kw: Any) -> ChainMetrics:
+    return ChainMetrics(
+        height=height,
+        tip_hash=tip,
+        tip_timestamp_ms=tip_ms,
+        mempool_size=kw.get("mempool_size", 0),
+        mempool_capacity=100,
+        fee_floor=1,
+        max_block_txs=10,
+        validators=VALS,
+        next_proposer=kw.get("next_proposer", VALS[(height + 1) % 3]),
+        blocks_by_proposer={v: 3 for v in VALS},
+        total_supply=1000,
+    )
+
+
+def _block(height: int, proposer: str) -> dict[str, Any]:
+    return {
+        "header": {
+            "height": height,
+            "parent": "00" * 32,
+            "timestamp_ms": NOW - (10 - height) * 1000,
+            "tx_root": "00" * 32,
+            "proposer": proposer,
+        },
+        "txs": [],
+        "signature": "ab" * 64,
+    }
+
+
+@dataclass
+class FakeNode:
+    metrics: ChainMetrics
+    validator: str | None
+    up: bool = True
+    genesis: str = GENESIS
+    peers: tuple[str, ...] = ("10.0.0.2:7000",)
+    calls: list[str] = field(default_factory=list)
+
+    def _check(self, what: str) -> None:
+        self.calls.append(what)
+        if not self.up:
+            raise ConnectionRefusedError("connection refused")
+
+    def get_metrics(self) -> ChainMetrics:
+        self._check("metrics")
+        return self.metrics
+
+    def node_info(self) -> NodeInfo:
+        self._check("info")
+        return NodeInfo(1, self.genesis, self.validator, self.peers, 0, 1000, NOW - 60_000)
+
+    def blocks(self, start: int, limit: int) -> list[dict[str, Any]]:
+        self._check("blocks")
+        top = self.metrics.height
+        return [_block(h, VALS[h % 3]) for h in range(start, min(top, start + limit - 1) + 1)]
+
+
+class _Reader:
+    """Adapts FakeNode to the reader interface (``metrics`` is a method)."""
+
+    def __init__(self, node: FakeNode) -> None:
+        self.node = node
+
+    def metrics(self) -> ChainMetrics:
+        return self.node.get_metrics()
+
+    def node_info(self) -> NodeInfo:
+        return self.node.node_info()
+
+    def blocks(self, start: int, limit: int) -> list[dict[str, Any]]:
+        return self.node.blocks(start, limit)
+
+
+def _cluster() -> tuple[Collector, dict[str, FakeNode]]:
+    nodes = {f"node-{i}": FakeNode(_metrics(), VALS[i]) for i in range(3)}
+    targets = [NodeTarget(name, name, 7000) for name in nodes]
+    c = Collector(targets, ConsoleConfig(), reader=lambda t: _Reader(nodes[t.name]))
+    return c, nodes
+
+
+def test_parse_node_and_approvals() -> None:
+    assert NodeTarget.parse("node-0=node-0:7000") == NodeTarget("node-0", "node-0", 7000)
+    assert NodeTarget.parse("127.0.0.1:7001").name == "127.0.0.1"
+    with pytest.raises(ValueError):
+        NodeTarget.parse("node-0")
+    assert Approvals.parse("2-of-3") == Approvals(2, 3, False)
+    with pytest.raises(ValueError):
+        Approvals.parse("4-of-3")
+
+
+def test_healthy_cluster_has_no_incidents_and_labels_validators() -> None:
+    c, _ = _cluster()
+    c.poll(NOW + 500)
+    s = c.snapshot(NOW + 500)
+    assert s["console"]["mode"] == "read-only"
+    assert s["console"]["action_token"] == "not-implemented"
+    assert s["network"]["height"] == 10 and s["network"]["nodes_reachable"] == 3
+    assert [v["label"] for v in s["validators"]] == ["node-0", "node-1", "node-2"]
+    assert all(v["status"] == "ok" for v in s["validators"])
+    assert s["incidents"] == [] and s["proposals"] == []
+    assert [b["height"] for b in s["recent_blocks"]][:3] == [10, 9, 8]
+    json.dumps(s)  # the whole snapshot is JSON
+
+
+def test_stopped_validator_opens_incidents_and_policy_blocks_removal() -> None:
+    c, nodes = _cluster()
+    c.poll(NOW)
+    # node-2 stops; it held the next slot, so the chain stalls at height 10
+    nodes["node-2"].up = False
+    stalled = _metrics(tip_ms=NOW, next_proposer=VALS[2])
+    for n in nodes.values():
+        n.metrics = stalled
+    for k in range(1, 5):
+        c.poll(NOW + 10_000 + k * 2_000)
+    s = c.snapshot(NOW + 18_000)
+    detectors = {i["detector"]: i for i in s["incidents"] if i["status"] == "open"}
+    assert set(detectors) == {"node-unreachable", "chain-stall"}
+    assert detectors["node-unreachable"]["severity"] == 1  # it was a validator
+    assert "node-2" in detectors["chain-stall"]["title"]
+    (prop,) = s["proposals"]
+    assert prop["kind"] == "remove_validator" and prop["target"] == VALS[2]
+    # three validators is the policy minimum, so removal is refused
+    assert prop["state"] == "blocked" and "below 3" in prop["policy_reason"]
+    assert detectors["chain-stall"]["proposal"] == prop["id"]
+    assert {v["label"]: v["status"] for v in s["validators"]}["node-2"] == "offline"
+
+    # node-2 comes back and the chain moves on: incidents close by themselves
+    nodes["node-2"].up = True
+    moving = _metrics(height=12, tip_ms=NOW + 20_000)
+    for n in nodes.values():
+        n.metrics = moving
+    c.poll(NOW + 20_500)
+    s = c.snapshot(NOW + 20_500)
+    assert all(i["status"] == "resolved" for i in s["incidents"])
+    assert any("đóng" in a["text"] for a in s["audit"])
+
+
+def test_lag_divergence_and_mempool_detectors() -> None:
+    c, nodes = _cluster()
+    nodes["node-1"].metrics = _metrics(height=10, tip="99" * 32)
+    nodes["node-2"].metrics = _metrics(height=3)
+    nodes["node-0"].metrics = _metrics(mempool_size=95)
+    c.poll(NOW + 500)
+    open_ = {i["detector"] for i in c.snapshot(NOW + 500)["incidents"]}
+    assert {"tip-divergence", "node-lag", "mempool-cap"} <= open_
+
+
+def test_genesis_change_clears_block_cache() -> None:
+    c, nodes = _cluster()
+    c.poll(NOW)
+    assert c.blocks
+    for n in nodes.values():
+        n.genesis = "22" * 32
+        n.metrics = _metrics(height=2)
+    c.poll(NOW + 2_000)
+    assert max(c.blocks) == 2
+
+
+def test_agents_never_apply_anything() -> None:
+    c, nodes = _cluster()
+    full = _metrics(mempool_size=90)
+    for n in nodes.values():
+        n.metrics = full
+    c.poll(NOW)
+    (prop,) = c.snapshot(NOW)["proposals"]
+    assert prop["kind"] == "set_fee_floor" and prop["state"] == "awaiting-approval"
+    # nothing but reads ever reached a node
+    for n in nodes.values():
+        assert set(n.calls) <= {"metrics", "info", "blocks"}
+
+
+def test_block_hash_and_tx_id_match_the_rust_ledger() -> None:
+    chain_mod = pytest.importorskip("agentnet._chain")
+    vals = [chain_mod.Keypair.insecure_from_label(f"v{i}") for i in range(3)]
+    alice = chain_mod.Keypair.insecure_from_label("alice")
+    chain = chain_mod.Chain([v.address for v in vals], {alice.address: 1000})
+    tid = chain.submit_transfer(alice, vals[0].address, 10, 1, 0)
+    by = {v.address: v for v in vals}
+    block = json.loads(chain.produce_block(by[chain.next_proposer], 5))
+    assert block_hash(block["header"]) == ChainMetrics.from_json(chain.metrics_json()).tip_hash
+    assert tx_id(block["txs"][0]) == tid
+    assert summarize_block(block)["fees"] == 1
+
+
+# ---------- HTTP ----------
+
+
+@pytest.fixture
+def server() -> Iterator[str]:
+    c, _ = _cluster()
+    c.poll()
+    srv = ConsoleServer(("127.0.0.1", 0), c)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _get(url: str) -> tuple[int, dict[str, str], bytes]:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def test_http_routes(server: str) -> None:
+    status, headers, body = _get(server + "/")
+    assert status == 200 and b"<title>" in body
+    assert "default-src 'self'" in headers["Content-Security-Policy"]
+    status, _, body = _get(server + "/api/v1/state")
+    assert status == 200 and json.loads(body)["network"]["height"] == 10
+    status, _, body = _get(server + "/api/v1/blocks?limit=3")
+    page = json.loads(body)
+    assert [b["height"] for b in page["blocks"]] == [10, 9, 8]
+    status, _, body = _get(server + "/api/v1/blocks?before=3&limit=5")
+    assert [b["height"] for b in json.loads(body)["blocks"]] == [2, 1, 0]
+    status, _, body = _get(server + "/api/v1/blocks/4")
+    assert status == 200 and json.loads(body)["transactions"] == []
+    assert _get(server + "/api/v1/blocks/99")[0] == 404
+    assert _get(server + "/nope")[0] == 404
+    assert _get(server + "/api/v1/blocks?limit=x")[0] == 400
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+def test_http_refuses_every_write(server: str, method: str) -> None:
+    req = urllib.request.Request(server + "/api/v1/state", data=b"{}", method=method)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=5)
+    assert e.value.code == 405
+    assert e.value.headers["Allow"] == "GET, HEAD"
+
+
+# ---------- against a real node ----------
+
+NODE_BIN = pathlib.Path(__file__).resolve().parents[2] / "target" / "debug" / "agentnet-node"
+
+
+@pytest.mark.skipif(not NODE_BIN.exists(), reason="build with: cargo build -p chain-node")
+def test_live_node_read_requests() -> None:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen(
+        [
+            str(NODE_BIN),
+            "--listen",
+            f"127.0.0.1:{port}",
+            "--validators",
+            "v0",
+            "--key",
+            "v0",
+            "--slot-ms",
+            "50",
+            "--metrics-every",
+            "0",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "RUST_LOG": "warn"},
+    )
+    try:
+        client = NodeClient("127.0.0.1", port, timeout=2)
+        deadline = time.monotonic() + 15
+        m = None
+        while time.monotonic() < deadline:
+            try:
+                m = client.metrics()
+                if m.height >= 3:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.1)
+        assert m is not None and m.height >= 3
+        info = client.node_info()
+        assert info.validator == m.validators[0] and info.peers == () and info.slot_ms == 50
+        blocks = client.blocks(1, 3)
+        assert [b["header"]["height"] for b in blocks] == [1, 2, 3]
+        assert block_hash(client.blocks(m.height, 1)[0]["header"]) == m.tip_hash
+
+        c = Collector([NodeTarget("solo", "127.0.0.1", port)], replace(ConsoleConfig()))
+        c.poll()
+        s = c.snapshot()
+        assert s["network"]["reference"] == "solo"
+        assert s["validators"][0]["label"] == "solo"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

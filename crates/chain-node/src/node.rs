@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chain_core::{
-    Block, Chain, ChainError, ChainMetrics, GenesisConfig, Hash, Keypair, Transaction,
+    Address, Block, Chain, ChainError, ChainMetrics, GenesisConfig, Hash, Keypair, Transaction,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -14,7 +14,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
-    read_message, write_message, Message, MAX_BLOCKS_PER_REPLY, PROTOCOL_VERSION,
+    read_message, write_message, Message, NodeInfo, MAX_BLOCKS_PER_REPLY, PROTOCOL_VERSION,
 };
 
 /// Blocks stamped further than this into the future are dropped.
@@ -31,6 +31,10 @@ pub struct NodeConfig {
     pub listen: SocketAddr,
     /// Peers to dial and keep reconnecting to.
     pub peers: Vec<SocketAddr>,
+    /// Peers given as `host:port`, such as a Docker service name. The name
+    /// is resolved again on every dial, so a peer that restarts with a new
+    /// address is found again.
+    pub peer_hosts: Vec<String>,
     pub genesis: GenesisConfig,
     /// Signing key when this node is a validator.
     pub validator: Option<Keypair>,
@@ -44,6 +48,7 @@ impl NodeConfig {
         NodeConfig {
             listen,
             peers: vec![],
+            peer_hosts: vec![],
             genesis,
             validator: None,
             slot: Duration::from_millis(1_000),
@@ -73,6 +78,9 @@ struct Shared {
     /// waits to sync instead of producing a block on a stale tip.
     best_peer_height: AtomicU64,
     max_peers: usize,
+    validator: Option<Address>,
+    slot: Duration,
+    started_ms: u64,
     tasks: Mutex<JoinSet<()>>,
 }
 
@@ -90,6 +98,9 @@ impl Node {
             next_peer_id: AtomicU64::new(1),
             best_peer_height: AtomicU64::new(0),
             max_peers: cfg.max_peers,
+            validator: cfg.validator.as_ref().map(Keypair::address),
+            slot: cfg.slot,
+            started_ms: now_ms(),
             tasks: Mutex::new(JoinSet::new()),
         });
         info!(%local_addr, genesis = %genesis, "node listening");
@@ -107,7 +118,10 @@ impl Node {
             }
         });
         for addr in cfg.peers {
-            shared.clone().dial_forever(addr);
+            shared.clone().dial_forever(addr.to_string());
+        }
+        for host in cfg.peer_hosts {
+            shared.clone().dial_forever(host);
         }
         if let Some(kp) = cfg.validator {
             let s = shared.clone();
@@ -123,7 +137,7 @@ impl Node {
 
     /// Dial `addr` and keep the connection up, reconnecting with backoff.
     pub fn connect(&self, addr: SocketAddr) {
-        self.shared.clone().dial_forever(addr);
+        self.shared.clone().dial_forever(addr.to_string());
     }
 
     pub fn peer_count(&self) -> usize {
@@ -136,6 +150,11 @@ impl Node {
 
     pub fn metrics(&self) -> ChainMetrics {
         self.shared.chain().metrics()
+    }
+
+    /// What this node answers to `GetNodeInfo`.
+    pub fn info(&self) -> NodeInfo {
+        self.shared.info()
     }
 
     /// Read-only access to the chain, e.g. for balances in tests.
@@ -173,17 +192,51 @@ impl Shared {
         tasks.spawn(fut);
     }
 
-    fn dial_forever(self: Arc<Self>, addr: SocketAddr) {
+    fn info(&self) -> NodeInfo {
+        let mut peers: Vec<String> = self
+            .peers
+            .lock()
+            .unwrap()
+            .values()
+            .map(|p| p.addr.to_string())
+            .collect();
+        peers.sort();
+        NodeInfo {
+            protocol_version: PROTOCOL_VERSION,
+            genesis: self.genesis,
+            validator: self.validator,
+            peers,
+            best_peer_height: self.best_peer_height.load(Ordering::Relaxed),
+            slot_ms: self.slot.as_millis() as u64,
+            started_ms: self.started_ms,
+        }
+    }
+
+    /// Up to `limit` blocks from height `from`, capped per reply.
+    fn blocks_from(&self, from: u64, limit: u32) -> Vec<Block> {
+        let limit = limit.min(MAX_BLOCKS_PER_REPLY) as u64;
+        let chain = self.chain();
+        (from..from.saturating_add(limit))
+            .map_while(|h| chain.block(h).cloned())
+            .collect()
+    }
+
+    /// Dial `target` (`ip:port` or `host:port`) and keep the connection up.
+    /// A host name is resolved again on every attempt.
+    fn dial_forever(self: Arc<Self>, target: String) {
         let s = self.clone();
         self.spawn(async move {
             let mut backoff = Duration::from_millis(200);
             loop {
-                match TcpStream::connect(addr).await {
+                match TcpStream::connect(target.as_str()).await {
                     Ok(stream) => {
                         backoff = Duration::from_millis(200);
-                        s.clone().run_connection(stream, addr).await;
+                        match stream.peer_addr() {
+                            Ok(addr) => s.clone().run_connection(stream, addr).await,
+                            Err(e) => debug!(%target, error = %e, "no peer address"),
+                        }
                     }
-                    Err(e) => debug!(%addr, error = %e, "dial failed"),
+                    Err(e) => debug!(%target, error = %e, "dial failed"),
                 }
                 sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(5));
@@ -233,9 +286,18 @@ impl Shared {
                 }
             };
             let keep = match (peer_id, msg) {
+                // Read-only requests are answered with or without a
+                // handshake, so monitoring tools need not join as peers.
                 (_, Message::GetMetrics) => {
                     let metrics = self.chain().metrics();
                     tx.try_send(Message::Metrics { metrics }).is_ok()
+                }
+                (_, Message::GetNodeInfo) => {
+                    tx.try_send(Message::NodeInfo { info: self.info() }).is_ok()
+                }
+                (None, Message::GetBlocks { from, limit }) => {
+                    let blocks = self.blocks_from(from, limit);
+                    tx.try_send(Message::Blocks { blocks }).is_ok()
                 }
                 (
                     None,
@@ -320,17 +382,15 @@ impl Shared {
             Message::Tx { tx } => self.on_tx(from, tx),
             Message::Block { block } => self.on_block(from, block, reply),
             Message::GetBlocks { from: start, limit } => {
-                let limit = limit.min(MAX_BLOCKS_PER_REPLY) as u64;
-                let blocks: Vec<Block> = {
-                    let chain = self.chain();
-                    (start..start.saturating_add(limit))
-                        .map_while(|h| chain.block(h).cloned())
-                        .collect()
-                };
+                let blocks = self.blocks_from(start, limit);
                 let _ = reply.try_send(Message::Blocks { blocks });
             }
             Message::Blocks { blocks } => self.on_blocks(blocks, reply),
-            Message::Metrics { .. } | Message::Hello { .. } | Message::GetMetrics => {}
+            Message::Metrics { .. }
+            | Message::Hello { .. }
+            | Message::GetMetrics
+            | Message::GetNodeInfo
+            | Message::NodeInfo { .. } => {}
         }
     }
 

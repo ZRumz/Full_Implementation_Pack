@@ -1,4 +1,4 @@
-use chain_core::{Block, ChainMetrics, Hash, Transaction};
+use chain_core::{Address, Block, ChainMetrics, Hash, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -41,6 +41,32 @@ pub enum Message {
     Metrics {
         metrics: ChainMetrics,
     },
+    /// Read-only request for a description of the answering node: its
+    /// validator key, peers and timing. Allowed before `Hello`, like
+    /// `GetMetrics`; the operator console reads nodes this way.
+    GetNodeInfo,
+    NodeInfo {
+        info: NodeInfo,
+    },
+}
+
+/// What a node says about itself in answer to `GetNodeInfo`. It describes
+/// this one node, not the network: nothing here has gone through consensus.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub protocol_version: u32,
+    pub genesis: Hash,
+    /// Address of the key this node produces blocks with, if it is a
+    /// validator.
+    pub validator: Option<Address>,
+    /// Remote addresses of the peers that completed the handshake.
+    pub peers: Vec<String>,
+    /// Highest height any peer has claimed.
+    pub best_peer_height: u64,
+    pub slot_ms: u64,
+    /// When the node started, in milliseconds since the Unix epoch, by the
+    /// node's own clock.
+    pub started_ms: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +121,18 @@ mod tests {
             Message::Tx { tx },
             Message::GetBlocks { from: 1, limit: 5 },
             Message::GetMetrics,
+            Message::GetNodeInfo,
+            Message::NodeInfo {
+                info: NodeInfo {
+                    protocol_version: PROTOCOL_VERSION,
+                    genesis: Hash::ZERO,
+                    validator: Some(kp.address()),
+                    peers: vec!["127.0.0.1:7001".into()],
+                    best_peer_height: 3,
+                    slot_ms: 1_000,
+                    started_ms: 42,
+                },
+            },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -117,5 +155,7 @@ mod tests {
     fn wire_format_is_tagged_json() {
         let json = serde_json::to_string(&Message::GetMetrics).unwrap();
         assert_eq!(json, r#"{"type":"get_metrics"}"#);
+        let json = serde_json::to_string(&Message::GetNodeInfo).unwrap();
+        assert_eq!(json, r#"{"type":"get_node_info"}"#);
     }
 }

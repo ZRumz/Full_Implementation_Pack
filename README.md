@@ -34,6 +34,8 @@ The full architecture document is in [English](docs/ARCHITECTURE.en.md) and [Vie
 | `crates/chain-node` | Peer-to-peer node library and the `agentnet-node` binary. |
 | `crates/chain-py` | PyO3 bindings, built as `agentnet._chain`. |
 | `python/agentnet` | Agents, the policy guard, the coordinator and a local simulator. |
+| `python/agentnet/console` | Read-only operator console: reads the nodes, raises incidents, serves a page and a JSON read API. |
+| `docker/`, `docker-compose.yml` | Images for the node and the console, and a local network of four nodes plus the console. |
 | `tests/python` | Unit tests for the Python side and end-to-end tests through the extension. |
 
 ## How control flows
@@ -125,11 +127,13 @@ change made on only one node would split the validator schedule.
 
 - **Wire format:** a 4-byte big-endian length, then a JSON message tagged
   by `type` (`hello`, `tx`, `block`, `get_blocks`, `blocks`,
-  `get_metrics`, `metrics`). Frames over 4 MiB close the connection.
+  `get_metrics`, `metrics`, `get_node_info`, `node_info`). Frames over
+  4 MiB close the connection.
 - **Handshake:** both sides open with `hello`. A peer with a different
   protocol version or genesis hash is dropped. The genesis hash commits to
   the whole genesis configuration: validators, allocations and limits.
-  Only `get_metrics` is answered before `hello`; anything else closes the
+  Only the read-only requests `get_metrics`, `get_node_info` and
+  `get_blocks` are answered before `hello`; anything else closes the
   connection.
 - **Gossip:** new transactions and blocks are forwarded to every other
   peer once, using a bounded cache of recently seen ids.
@@ -164,6 +168,39 @@ from agentnet.agents import ModelAgent
 
 agent = ModelAgent(complete=lambda prompt: my_llm_client(prompt))
 ```
+
+### Docker network and operator console
+
+Three validators, one following node and the operator console:
+
+```bash
+docker compose up --build -d
+```
+
+Then open <http://127.0.0.1:8080>. The console reads every node with the
+read-only requests above, runs the agents in advisory mode, and shows height,
+validators, blocks, incidents and agent proposals. It has no route that
+writes to a node and holds no keys; it has no login either, so it is
+published on 127.0.0.1 only.
+
+Stop a validator to watch the chain stall and the agents react:
+
+```bash
+docker compose stop node-2
+```
+
+```bash
+docker compose start node-2
+```
+
+Run the console without Docker against local nodes:
+
+```bash
+python -m agentnet.console --node node-0=127.0.0.1:7000 --node node-1=127.0.0.1:7001 --node node-2=127.0.0.1:7002
+```
+
+See [section 12 of the architecture document](docs/ARCHITECTURE.en.md#12-operator-console-and-the-docker-network)
+for what the console reads and what it leaves out.
 
 ## Scope and next steps
 

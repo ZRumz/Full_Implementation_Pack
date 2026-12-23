@@ -18,9 +18,10 @@ struct Args {
     /// Address to listen on for peers.
     #[arg(long, default_value = "127.0.0.1:7000")]
     listen: SocketAddr,
-    /// Peer to dial; repeat for several.
+    /// Peer to dial, as `ip:port` or `host:port` (for example a Docker
+    /// service name); repeat for several.
     #[arg(long = "peer")]
-    peers: Vec<SocketAddr>,
+    peers: Vec<String>,
     /// Comma-separated validator labels, in schedule order. Must be the same
     /// on every node.
     #[arg(long, value_delimiter = ',', default_value = "v0,v1,v2")]
@@ -72,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
     genesis.fee_floor = args.fee_floor;
 
     let mut cfg = NodeConfig::new(args.listen, genesis);
-    cfg.peers = args.peers;
+    cfg.peer_hosts = args.peers;
     cfg.validator = args.key.as_deref().map(Keypair::insecure_from_label);
     cfg.slot = Duration::from_millis(args.slot_ms);
     let node = Node::start(cfg).await?;
