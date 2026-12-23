@@ -1,0 +1,17 @@
+[package]
+name = "chain-py"
+description = "Python bindings for chain-core, imported as agentnet._chain."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_chain"
+crate-type = ["cdylib"]
+
+[dependencies]
+chain-core.workspace = true
+pyo3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

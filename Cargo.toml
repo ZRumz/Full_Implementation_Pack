@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/chain-core", "crates/chain-node", "crates/chain-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ZRumz/Full_Implementation_Pack"
+
+[workspace.dependencies]
+chain-core = { path = "crates/chain-core" }
+ed25519-dalek = "3.0.0"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
