@@ -179,13 +179,17 @@ impl Governance {
                 max: MAX_BLOCK_VOTES,
             });
         }
+        // Check every vote before recording any, so a block with one bad
+        // vote leaves governance untouched.
         let mut in_block = BTreeSet::new();
         for v in votes {
             check_vote(v, validators, height)?;
-            let id = v.action.id();
-            if !in_block.insert((id, v.voter)) {
+            if !in_block.insert((v.action.id(), v.voter)) {
                 return Err(ChainError::DuplicateVote);
             }
+        }
+        for v in votes {
+            let id = v.action.id();
             let p = self.pending.entry(id).or_insert_with(|| Proposal {
                 action: v.action.clone(),
                 votes: BTreeMap::new(),
@@ -283,6 +287,24 @@ mod tests {
         assert_eq!(g.events().len(), 1);
         assert!(g.events()[0].enacted);
         assert_eq!(g.pending().count(), 0);
+    }
+
+    #[test]
+    fn a_bad_vote_records_nothing() {
+        let keys = kps(3);
+        let vals = set(&keys);
+        let outsider = Keypair::insecure_from_label("outsider");
+        let act = GovAction::SetFeeFloor { floor: 6 };
+        let mut g = Governance::default();
+        let votes = vec![
+            GovVote::new_signed(&keys[0], act.clone(), 10),
+            GovVote::new_signed(&outsider, act, 10),
+        ];
+        assert!(matches!(
+            g.record_votes(&votes, &vals, 1),
+            Err(ChainError::NotValidator(_))
+        ));
+        assert_eq!(g, Governance::default());
     }
 
     #[test]

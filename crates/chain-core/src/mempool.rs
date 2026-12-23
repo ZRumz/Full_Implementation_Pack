@@ -152,17 +152,15 @@ impl Mempool {
         let mut best: BTreeMap<(Hash, Address), (&GovVote, Hash)> = BTreeMap::new();
         let mut stale = Vec::new();
         for (id, v) in &self.votes {
-            // Votes that can never be included again are evicted, so the
-            // pool cannot fill up with dead entries: expired, already on
-            // chain, or from an address that is no longer a validator.
-            if v.expires_at < height
-                || gov.has_vote(&v.action, &v.voter, v.expires_at)
-                || !validators.contains(&v.voter)
-            {
+            if v.expires_at < height || gov.has_vote(&v.action, &v.voter, v.expires_at) {
                 stale.push(*id);
                 continue;
             }
-            if v.expires_at > height + MAX_VOTE_TTL {
+            // Skipped but kept: a voter missing from this branch's set may
+            // still be a validator on a branch a reorg switches to, and the
+            // vote leaves the pool when it expires. Outsiders never get in:
+            // `Chain::submit_vote` admits only current validators' votes.
+            if !validators.contains(&v.voter) || v.expires_at > height + MAX_VOTE_TTL {
                 continue;
             }
             let key = (v.action.id(), v.voter);
@@ -247,14 +245,13 @@ mod tests {
         let expired = m
             .insert_vote(GovVote::new_signed(&v, act.clone(), 1))
             .unwrap();
-        let outsider_vote = m
-            .insert_vote(GovVote::new_signed(&outsider, act, 9))
+        m.insert_vote(GovVote::new_signed(&outsider, act, 9))
             .unwrap();
         let (picked, mut stale) = m.select_votes(&Governance::default(), &vals, 3, 10);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].expires_at, 9);
         stale.sort();
-        let mut want = vec![short, expired, outsider_vote];
+        let mut want = vec![short, expired];
         want.sort();
         assert_eq!(stale, want);
     }

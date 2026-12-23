@@ -863,34 +863,42 @@ mod tests {
     }
 
     #[test]
-    fn votes_from_a_removed_validator_are_evicted() {
-        let mut n = net_with(4);
-        let victim = n.vals[3].address();
-        let late = GovVote::new_signed(&n.vals[3], GovAction::SetFeeFloor { floor: 9 }, 50);
-        n.chain.submit_vote(late).unwrap();
-        // the victim's vote alone is no majority; three others remove it
-        let rm = GovAction::RemoveValidator { address: victim };
-        for kp in &n.vals[..3] {
-            n.chain
-                .submit_vote(GovVote::new_signed(kp, rm.clone(), 50))
+    fn reorg_keeps_votes_of_a_validator_restored_on_the_new_branch() {
+        // Node a pools v3's own vote. Block 1, built elsewhere without that
+        // vote, removes v3; a then builds on it. A longer branch that never
+        // removed v3 wins, and v3's vote must still be in a's pool.
+        let mut a = net_with(4);
+        let mut other = net_with(4);
+        let mut longer = net_with(4);
+        let v3 = a.vals[3].address();
+        let own = GovVote::new_signed(&a.vals[3], GovAction::SetFeeFloor { floor: 9 }, 60);
+        let own_id = own.id();
+        a.chain.submit_vote(own).unwrap();
+        let rm = GovAction::RemoveValidator { address: v3 };
+        for kp in &other.vals[..3] {
+            other
+                .chain
+                .submit_vote(GovVote::new_signed(kp, rm.clone(), 60))
                 .unwrap();
         }
-        let mut slot = 1;
-        while n.chain.validators().contains(&victim) {
-            if n.chain.slot_owner(slot) != victim {
-                n.produce(slot);
-            }
-            slot += 1;
+        let removal = other.produce(1);
+        a.chain.import_block(removal).unwrap();
+        assert!(!a.chain.validators().contains(&v3));
+        a.produce(2); // v3 is not in this branch's set: its vote is skipped
+        assert_eq!(a.chain.mempool().vote_count(), 1, "kept, not evicted");
+
+        for s in [3, 4, 5] {
+            longer.produce(s);
         }
-        // any vote still pooled from the victim is dropped at the next block
-        loop {
-            if n.chain.slot_owner(slot) != victim {
-                break;
-            }
-            slot += 1;
+        for h in 1..=3 {
+            a.chain
+                .import_block(longer.chain.block(h).unwrap().clone())
+                .unwrap();
         }
-        n.produce(slot);
-        assert_eq!(n.chain.mempool().vote_count(), 0);
+        assert_eq!(a.chain.tip().hash(), longer.chain.tip().hash());
+        assert!(a.chain.validators().contains(&v3));
+        let blk = a.produce(6);
+        assert!(blk.votes.iter().any(|v| v.id() == own_id));
     }
 
     #[test]
