@@ -38,7 +38,8 @@ pub struct NodeConfig {
     pub genesis: GenesisConfig,
     /// Signing key when this node is a validator.
     pub validator: Option<Keypair>,
-    /// How often a validator checks whether it holds the next slot.
+    /// Slot length: a validator produces a block only once at least this
+    /// long has passed since the timestamp of the block it builds on.
     pub slot: Duration,
     pub max_peers: usize,
 }
@@ -488,9 +489,16 @@ impl Shared {
         }
     }
 
+    /// Produce a block whenever this validator holds the next slot and a
+    /// full slot has passed since the tip's timestamp. Checking only "is it
+    /// my turn" on a timer of its own let validators whose timers run out of
+    /// phase produce several blocks per slot, most visibly right after a
+    /// stall; anchoring on the tip's timestamp keeps blocks a slot apart.
     async fn produce_loop(self: Arc<Self>, kp: Keypair, slot: Duration) {
         let me = kp.address();
-        let mut tick = tokio::time::interval(slot);
+        let slot_ms = slot.as_millis() as u64;
+        // Check several times per slot so a block lands close to its time.
+        let mut tick = tokio::time::interval((slot / 4).max(Duration::from_millis(5)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
@@ -503,7 +511,11 @@ impl Shared {
                     debug!("behind peers; syncing before producing");
                     continue;
                 }
-                let ts = now_ms().max(chain.tip().header.timestamp_ms + 1);
+                let now = now_ms();
+                if now < chain.tip().header.timestamp_ms.saturating_add(slot_ms) {
+                    continue;
+                }
+                let ts = now.max(chain.tip().header.timestamp_ms + 1);
                 chain.produce_block(&kp, ts)
             };
             match block {

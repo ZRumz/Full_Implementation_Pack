@@ -32,6 +32,8 @@ struct Args {
     /// Genesis balance as LABEL=AMOUNT; repeat for several.
     #[arg(long = "alloc", default_values_t = ["alice=1000000".to_string()])]
     allocs: Vec<String>,
+    /// Slot length: a validator produces a block only once this long has
+    /// passed since the timestamp of the block it builds on.
     #[arg(long, default_value_t = 1_000)]
     slot_ms: u64,
     #[arg(long, default_value_t = 1)]

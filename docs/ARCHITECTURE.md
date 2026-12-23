@@ -339,12 +339,16 @@ flowchart TD
 
 ### 4.7 Sản xuất khối
 
-Mỗi `slot` (mặc định 1 giây) validator kiểm tra:
+Bốn lần mỗi `slot` (mặc định 1 giây) validator kiểm tra:
 
 1. Mình có phải `next_proposer` không.
 2. Chiều cao của mình có ≥ `best_peer_height` không. Nếu đang tụt lại thì chờ
    đồng bộ, **không** sản xuất khối trên tip cũ (tránh tự rẽ nhánh).
-3. Timestamp = `max(now, timestamp_tip + 1)`.
+3. Đã qua ít nhất một `slot` kể từ timestamp của tip chưa. Nhờ vậy các khối
+   cách nhau ít nhất một slot kể cả khi bộ đếm giờ của các validator lệch pha,
+   ví dụ ngay sau khi chuỗi dừng. Chỉ validator trung thực tuân theo điều này;
+   `import_block` không kiểm tra.
+4. Timestamp = `max(now, timestamp_tip + 1)`.
 
 Khối mới được đánh dấu đã thấy rồi phát cho mọi peer.
 
@@ -357,7 +361,7 @@ Khối mới được đánh dấu đã thấy rồi phát cho mọi peer.
 | `--validators` | `v0,v1,v2` | Nhãn validator theo thứ tự lịch; phải giống nhau trên mọi node. |
 | `--key` | — | Nhãn khóa của node này; bỏ trống để chạy node chỉ theo dõi. |
 | `--alloc` | `alice=1000000` | Số dư genesis dạng `NHÃN=SỐ` (lặp lại được). |
-| `--slot-ms` | `1000` | Chu kỳ kiểm tra lượt sản xuất khối. |
+| `--slot-ms` | `1000` | Độ dài slot: khoảng tối thiểu giữa một khối và khối kế tiếp validator này tạo trên nó. |
 | `--fee-floor` | `1` | Phí tối thiểu ban đầu. |
 | `--metrics-every` | `10` | Số giây giữa các dòng log trạng thái; `0` để tắt. |
 

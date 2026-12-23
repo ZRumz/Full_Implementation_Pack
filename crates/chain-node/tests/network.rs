@@ -63,6 +63,19 @@ async fn three_validators_agree_and_late_node_syncs() {
     .await;
     wait_for("height 9", || [&a, &b, &c].iter().all(|n| n.height() >= 9)).await;
 
+    // honest validators keep blocks at least one slot apart
+    let ts: Vec<u64> = (1..=9)
+        .map(|h| a.with_chain(|ch| ch.block(h).unwrap().header.timestamp_ms))
+        .collect();
+    for w in ts.windows(2) {
+        assert!(
+            w[1] - w[0] >= SLOT.as_millis() as u64,
+            "blocks {} ms apart, slot is {:?}",
+            w[1] - w[0],
+            SLOT
+        );
+    }
+
     // every node holds the same block at each height
     for h in 1..=9 {
         let hashes: Vec<_> = [&a, &b, &c]

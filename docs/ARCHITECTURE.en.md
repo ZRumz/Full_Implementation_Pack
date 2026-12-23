@@ -348,13 +348,17 @@ flowchart TD
 
 ### 4.7 Block production
 
-Every `slot` (1 second by default) a validator checks:
+Four times per `slot` (1 second by default) a validator checks:
 
 1. Whether it is the `next_proposer`.
 2. Whether its height is ≥ `best_peer_height`. If it is behind, it waits to
    sync and does **not** produce a block on a stale tip (which would fork
    itself).
-3. Timestamp = `max(now, tip timestamp + 1)`.
+3. Whether at least one `slot` has passed since the tip's timestamp. This
+   keeps blocks a slot apart even when validators' timers run out of phase,
+   for example right after a stall. Only honest validators follow this;
+   `import_block` does not check it.
+4. Timestamp = `max(now, tip timestamp + 1)`.
 
 The new block is marked as seen, then broadcast to every peer.
 
@@ -367,7 +371,7 @@ The new block is marked as seen, then broadcast to every peer.
 | `--validators` | `v0,v1,v2` | Validator labels in schedule order; must be the same on every node. |
 | `--key` | — | Label of this node's key; leave it out to run a node that only follows the chain. |
 | `--alloc` | `alice=1000000` | Genesis balance as `LABEL=AMOUNT` (repeatable). |
-| `--slot-ms` | `1000` | How often to check for a production turn. |
+| `--slot-ms` | `1000` | Slot length: the least time between a block and the next one this validator produces on it. |
 | `--fee-floor` | `1` | Initial fee floor. |
 | `--metrics-every` | `10` | Seconds between status log lines; `0` turns them off. |
 
