@@ -26,10 +26,28 @@ pub enum ChainError {
     BadHeight { expected: u64, got: u64 },
     #[error("parent hash does not match the chain tip")]
     BadParent,
-    #[error("block timestamp is not after its parent")]
-    BadTimestamp,
+    #[error("block slot {slot} does not match its timestamp or is not after its parent's slot")]
+    BadSlot { slot: u64 },
+    #[error("parent block is unknown")]
+    UnknownParent,
     #[error("transaction root does not match the block body")]
     BadTxRoot,
+    #[error("governance root does not match the block body")]
+    BadGovRoot,
+    #[error("{0} is not a validator")]
+    NotValidator(String),
+    #[error("vote expired at height {expires_at}, block is at {height}")]
+    VoteExpired { expires_at: u64, height: u64 },
+    #[error("vote stays live longer than {max} blocks")]
+    VoteTtlTooLong { max: u64 },
+    #[error("same voter voted twice for one action in a block")]
+    DuplicateVote,
+    #[error("block holds {got} votes, the limit is {max}")]
+    TooManyVotes { got: usize, max: usize },
+    #[error("vote already known")]
+    DuplicateVoteInPool,
+    #[error("slot length must be above zero")]
+    ZeroSlot,
     #[error("block proposed by {got}, but height belongs to {expected}")]
     WrongProposer { expected: String, got: String },
     #[error("validator set must not be empty")]

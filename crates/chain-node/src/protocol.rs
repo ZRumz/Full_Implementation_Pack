@@ -1,8 +1,8 @@
-use chain_core::{Block, ChainMetrics, Hash, Transaction};
+use chain_core::{Block, ChainMetrics, GovVote, Hash, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame accepted from a peer. Bigger frames close the connection
 /// before any of the body is read, so a peer cannot make us buffer
@@ -27,6 +27,10 @@ pub enum Message {
     Block {
         block: Block,
     },
+    /// Gossip a governance vote.
+    Vote {
+        vote: GovVote,
+    },
     /// Ask for blocks starting at `from`, at most `limit` of them.
     GetBlocks {
         from: u64,
@@ -40,6 +44,21 @@ pub enum Message {
     GetMetrics,
     Metrics {
         metrics: ChainMetrics,
+    },
+    /// Client submissions, allowed before `Hello`. Both are signed by their
+    /// author, so the node checks them like gossip and answers with
+    /// `Submitted` or `Rejected`.
+    SubmitTx {
+        tx: Transaction,
+    },
+    SubmitVote {
+        vote: GovVote,
+    },
+    Submitted {
+        id: Hash,
+    },
+    Rejected {
+        reason: String,
     },
 }
 
@@ -93,6 +112,13 @@ mod tests {
                 height: 3,
             },
             Message::Tx { tx },
+            Message::Vote {
+                vote: chain_core::GovVote::new_signed(
+                    &kp,
+                    chain_core::GovAction::SetFeeFloor { floor: 2 },
+                    9,
+                ),
+            },
             Message::GetBlocks { from: 1, limit: 5 },
             Message::GetMetrics,
         ];

@@ -31,6 +31,8 @@ struct Args {
     /// Genesis balance as LABEL=AMOUNT; repeat for several.
     #[arg(long = "alloc", default_values_t = ["alice=1000000".to_string()])]
     allocs: Vec<String>,
+    /// Slot length in milliseconds. Part of the genesis: must be the same on
+    /// every node.
     #[arg(long, default_value_t = 1_000)]
     slot_ms: u64,
     #[arg(long, default_value_t = 1)]
@@ -70,11 +72,11 @@ async fn main() -> anyhow::Result<()> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut genesis = GenesisConfig::new(validators, allocations);
     genesis.fee_floor = args.fee_floor;
+    genesis.slot_ms = args.slot_ms;
 
     let mut cfg = NodeConfig::new(args.listen, genesis);
     cfg.peers = args.peers;
     cfg.validator = args.key.as_deref().map(Keypair::insecure_from_label);
-    cfg.slot = Duration::from_millis(args.slot_ms);
     let node = Node::start(cfg).await?;
 
     if args.metrics_every > 0 {
@@ -86,8 +88,10 @@ async fn main() -> anyhow::Result<()> {
                     tracing::info!(
                         height = m.height,
                         peers = node.peer_count(),
+                        validators = m.validators.len(),
+                        fee_floor = m.fee_floor,
                         mempool = m.mempool_size,
-                        next = %m.next_proposer,
+                        proposals = m.pending_proposals.len(),
                         "status"
                     );
                 }

@@ -24,8 +24,13 @@ class AuditEntry:
 
 
 class Coordinator:
-    """Runs agents, routes every proposal through the policy, applies the
-    approved ones, and keeps an audit log of all of it."""
+    """Runs agents, routes every proposal through the policy, hands the
+    approved ones to the adapter, and keeps an audit log of all of it.
+
+    With a voting adapter, ``applied`` in the audit log means this
+    validator's vote was cast; the chain enacts the change once a majority
+    has voted.
+    """
 
     def __init__(self, chain: ChainAdapter, agents: Sequence[Agent], policy: Policy) -> None:
         self.chain = chain
