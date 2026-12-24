@@ -163,7 +163,7 @@ def poll_forever(collector: Collector, stop: threading.Event) -> None:
     interval = collector.config.poll_ms / 1000
     while not stop.is_set():
         try:
-            collector.poll()
+            collector.poll(wait_s=collector.config.read_wait_s)
         except Exception:
             log.exception("poll failed")
         stop.wait(interval)

@@ -379,6 +379,65 @@ def test_check_command_against_a_closed_port(capsys: pytest.CaptureFixture[str])
     assert "LỖI" in out and "Đọc được 0/1 node." in out
 
 
+def test_a_slow_node_does_not_hold_up_the_others() -> None:
+    """A stopped container's name takes seconds to look up. Meanwhile the
+    other nodes stay current, and the real reason is shown once it is known."""
+    c, nodes = _cluster()
+    c.poll(NOW)
+    release = threading.Event()
+    slow_reads: list[str] = []
+
+    class Slow(_Reader):
+        def metrics(self) -> ChainMetrics:
+            slow_reads.append("metrics")
+            assert release.wait(10)
+            raise socket.gaierror(-2, "Name or service not known")
+
+    healthy = c._reader
+    c._reader = lambda t: Slow(nodes[t.name]) if t.name == "node-2" else healthy(t)
+
+    start = time.monotonic()
+    for i in (1, 2, 3):
+        for name in ("node-0", "node-1"):
+            nodes[name].metrics = _metrics(10 + i, NOW + i * 1000)
+        c.poll(NOW + i * 1000, wait_s=0.05)
+        assert c.nodes["node-0"].metrics.height == c.nodes["node-1"].metrics.height == 10 + i
+    assert time.monotonic() - start < 5
+    assert slow_reads == ["metrics"]  # one read at a time, not one per poll
+    assert c.nodes["node-2"].reachable and c.nodes["node-2"].last_seen_ms == NOW
+    assert c.reference != "node-2"
+
+    release.set()
+    c.poll(NOW + 4000)
+    assert not c.nodes["node-2"].reachable
+    assert "không phân giải được" in (c.nodes["node-2"].error or "")
+    assert any(i.key == "node-down:node-2" for i in c.incidents)
+
+
+def test_a_read_that_never_ends_counts_as_unreachable() -> None:
+    c, nodes = _cluster()
+    c.config = replace(c.config, read_overdue_s=0.0)
+    c.poll(NOW)
+    release = threading.Event()
+
+    class Hung(_Reader):
+        def metrics(self) -> ChainMetrics:
+            release.wait(10)
+            return super().metrics()
+
+    healthy = c._reader
+    c._reader = lambda t: Hung(nodes[t.name]) if t.name == "node-2" else healthy(t)
+    try:
+        c.poll(NOW + 1000, wait_s=0.05)
+        assert not c.nodes["node-2"].reachable
+        assert "quá thời gian chờ" in (c.nodes["node-2"].error or "")
+        assert c.nodes["node-0"].reachable
+    finally:
+        release.set()
+    c.poll(NOW + 2000)  # the late answer arrives and the node is back
+    assert c.nodes["node-2"].reachable
+
+
 def test_skipped_turns_raise_an_incident() -> None:
     c, nodes = _cluster()
     c.poll(NOW)

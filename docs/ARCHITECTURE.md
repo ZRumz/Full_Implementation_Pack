@@ -647,7 +647,8 @@ flowchart LR
 - **Đường đọc:** `Collector` đọc từng node mỗi 2 giây bằng ba yêu cầu chỉ đọc
   của giao thức, chọn node tham chiếu là node có genesis theo đa số và độ cao lớn
   nhất, rồi phục vụ `GET /api/v1/state`, `GET /api/v1/blocks`,
-  `GET /api/v1/blocks/{h}` và trang `/`.
+  `GET /api/v1/blocks/{h}` và trang `/`. Các node được đọc song song; node trả lời
+  chậm không giữ các node khác lại, kết quả của nó được dùng ở lượt đọc sau.
 - **Không có đường ghi:** máy chủ HTTP chỉ có `GET` và `HEAD`; phương thức khác
   trả 405. Console không giữ khóa. Agent chạy qua `Coordinator` với adapter luôn
   từ chối `apply`, nên đề xuất chỉ được ghi lại cùng quyết định của `Policy`.

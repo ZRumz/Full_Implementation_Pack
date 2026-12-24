@@ -664,7 +664,8 @@ flowchart LR
 - **Read path:** `Collector` reads every node each 2 seconds with the three
   read-only requests, picks as reference the node on the majority genesis with
   the greatest height, and serves `GET /api/v1/state`, `GET /api/v1/blocks`,
-  `GET /api/v1/blocks/{h}` and the page at `/`.
+  `GET /api/v1/blocks/{h}` and the page at `/`. Nodes are read in parallel; a
+  slow one does not hold up the others, and its answer is used by a later read.
 - **No write path:** the HTTP server has only `GET` and `HEAD`; any other
   method gets 405. The console holds no keys. Agents run through a
   `Coordinator` whose adapter always refuses `apply`, so proposals are only

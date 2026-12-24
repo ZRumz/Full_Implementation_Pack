@@ -17,6 +17,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any, Protocol
 
@@ -251,6 +252,13 @@ class ConsoleConfig:
     lag_blocks: int = 5
     approvals: Approvals = field(default_factory=Approvals)
     rpc_timeout_s: float = 1.5
+    #: How long one round of the poll loop waits for the nodes. A node that
+    #: needs longer is picked up by a later round, so it never holds up the
+    #: others. Looking up the name of a stopped container takes seconds, and
+    #: ``getaddrinfo`` has no timeout of its own.
+    read_wait_s: float = 0.5
+    #: A node whose read is still running after this long counts as unreachable.
+    read_overdue_s: float = 5.0
 
 
 class Collector:
@@ -282,6 +290,9 @@ class Collector:
             self.policy,
         )
         self.lock = threading.RLock()
+        # One read per node at a time, each in its own thread.
+        self._pool = ThreadPoolExecutor(len(self.nodes), thread_name_prefix="read-node")
+        self._reads: dict[str, tuple[float, Future[NodeStatus]]] = {}
         self.reference: str | None = None
         self.genesis: str | None = None
         self.blocks: dict[int, dict[str, Any]] = {}
@@ -296,9 +307,13 @@ class Collector:
 
     # ---------- polling ----------
 
-    def poll(self, at_ms: int | None = None) -> None:
-        """Read every node once, then update blocks, agents and incidents."""
-        readings = [self._read(t.target) for t in self.nodes.values()]
+    def poll(self, at_ms: int | None = None, wait_s: float | None = None) -> None:
+        """Read the nodes in parallel, then update blocks, agents and incidents.
+
+        Waits for every node by default. With ``wait_s``, a node that has not
+        answered by then keeps its last status, and its answer is used by the
+        first poll after it arrives."""
+        readings = self._read_all(wait_s)
         t = now_ms() if at_ms is None else at_ms
         with self.lock:
             for r in readings:
@@ -310,13 +325,34 @@ class Collector:
                     r.last_seen_ms = prev.last_seen_ms
                     r.info = prev.info  # keep the last known role of a node that went away
                 self.nodes[r.target.name] = r
-            self._choose_reference()
+            self._choose_reference(t)
             ref = self._ref_status()
             if ref is not None and ref.metrics is not None:
                 self.history.append((t, ref.metrics.height))
                 self._refresh_blocks(ref)
                 self._run_agents(ref.metrics, t)
             self._detect(t)
+
+    def _read_all(self, wait_s: float | None) -> list[NodeStatus]:
+        """The readings that are ready within ``wait_s``, one per node at most."""
+        for name, n in self.nodes.items():
+            if name not in self._reads:
+                read = self._pool.submit(self._read, n.target)
+                self._reads[name] = (time.monotonic(), read)
+        wait([read for _, read in self._reads.values()], timeout=wait_s)
+        readings = []
+        for name, (started, read) in list(self._reads.items()):
+            if read.done():
+                del self._reads[name]
+                readings.append(read.result())
+            elif (
+                self.nodes[name].reachable
+                and time.monotonic() - started > self.config.read_overdue_s
+            ):
+                late = NodeStatus(self.nodes[name].target)
+                late.error = describe_error(TimeoutError())
+                readings.append(late)
+        return readings
 
     def _read(self, target: NodeTarget) -> NodeStatus:
         status = NodeStatus(target)
@@ -331,8 +367,11 @@ class Collector:
             status.error = describe_error(e)
         return status
 
-    def _choose_reference(self) -> None:
+    def _choose_reference(self, t: int) -> None:
         live = [n for n in self.nodes.values() if n.reachable and n.metrics and n.info]
+        # Prefer nodes that answered in this poll: blocks are fetched from the
+        # reference, and one that has just stopped would hold up the poll.
+        live = [n for n in live if n.polled_ms == t] or live
         if not live:
             self.reference = None
             return
