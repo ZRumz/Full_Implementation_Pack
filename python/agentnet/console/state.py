@@ -11,6 +11,7 @@ holds no keys.
 from __future__ import annotations
 
 import hashlib
+import re
 import socket
 import threading
 import time
@@ -59,6 +60,43 @@ class NodeTarget:
     @property
     def endpoint(self) -> str:
         return f"{self.host}:{self.port}"
+
+
+def parse_nodes(text: str) -> list[NodeTarget]:
+    """Parse the node list the console reads.
+
+    Entries are separated by commas, semicolons, spaces or new lines. Each is
+    ``NAME=HOST:PORT``, ``HOST:PORT``, or a port range ``HOST:FIRST-LAST``
+    for nodes published side by side, such as ``127.0.0.1:7000-7003``. An
+    entry without a name is named after its host, or after host and port
+    when several entries share a host.
+    """
+    raw: list[tuple[str, str, int]] = []
+    for entry in re.split(r"[,;\s]+", text.strip()):
+        if not entry:
+            continue
+        name, _, addr = entry.rpartition("=")
+        host, sep, ports = addr.rpartition(":")
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", ports)
+        if not sep or not host or m is None:
+            raise ValueError(f"node must be NAME=HOST:PORT or HOST:PORT, got {entry!r}")
+        first, last = int(m.group(1)), int(m.group(2) or m.group(1))
+        if not 0 < first <= last < 65536 or last - first > 64:
+            raise ValueError(f"bad port range in {entry!r}")
+        if name and first != last:
+            raise ValueError(f"a named node takes one port, got {entry!r}")
+        raw.extend((name, host, port) for port in range(first, last + 1))
+    if not raw:
+        raise ValueError("no nodes given")
+    hosts = [h for n, h, _ in raw if not n]
+    out = [
+        NodeTarget(n or (h if hosts.count(h) == 1 else f"{h}:{port}"), h, port)
+        for n, h, port in raw
+    ]
+    names = [t.name for t in out]
+    if len(set(names)) != len(names):
+        raise ValueError("node names must be unique")
+    return out
 
 
 @dataclass(frozen=True)
@@ -146,6 +184,30 @@ class _SnapshotAdapter:
         raise NotImplementedError(
             "read-only console: an approved change needs an ActionToken, which is not built yet"
         )
+
+
+def connection_report(collector: Collector) -> tuple[bool, str]:
+    """One line per node after a poll: whether it could be read, and why not.
+    Returns whether every node could be read."""
+    lines = []
+    with collector.lock:
+        nodes = list(collector.nodes.values())
+    width = max(len(n.target.name) for n in nodes)
+    for n in nodes:
+        head = f"{n.target.name:<{width}}  {n.target.endpoint:<24}"
+        if n.reachable and n.metrics is not None:
+            role = "validator" if n.info and n.info.validator else "theo dõi"
+            peers = len(n.info.peers) if n.info else 0
+            lines.append(
+                f"OK    {head} #{n.metrics.height}, {role}, {peers} peer, {n.latency_ms} ms"
+            )
+        else:
+            lines.append(f"LỖI   {head} {n.error}")
+    ok = all(n.reachable for n in nodes)
+    total = len(nodes)
+    good = sum(1 for n in nodes if n.reachable)
+    lines.append(f"Đọc được {good}/{total} node.")
+    return ok, "\n".join(lines)
 
 
 def describe_error(e: BaseException) -> str:

@@ -183,6 +183,12 @@ validators, blocks, incidents and agent proposals. It has no route that
 writes to a node and holds no keys; it has no login either, so it is
 published on 127.0.0.1 only.
 
+Check which nodes the console can read, and why not:
+
+```bash
+docker compose run --rm --no-deps console --check
+```
+
 Stop a validator to watch the chain stall and the agents react:
 
 ```bash
@@ -196,7 +202,7 @@ docker compose start node-2
 Run the console without Docker against local nodes:
 
 ```bash
-python -m agentnet.console --node node-0=127.0.0.1:7000 --node node-1=127.0.0.1:7001 --node node-2=127.0.0.1:7002
+python -m agentnet.console --nodes node-0=127.0.0.1:7000,node-1=127.0.0.1:7001,node-2=127.0.0.1:7002
 ```
 
 To connect the console to nodes in Docker Desktop on your own machine

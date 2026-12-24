@@ -1,20 +1,18 @@
 # Local development network: three validators, one following node and the
-# operator console.
+# operator console. The same on Docker Desktop (Mac, Windows) and Linux:
 #
 #   docker compose up --build -d
 #   open http://127.0.0.1:8080
+#   docker compose run --rm --no-deps console --check     # which nodes answer, and why not
 #
-# Works the same on Docker Desktop (Mac, Windows) and on Linux. The nodes
-# talk on a private network and publish no ports; add
-# -f docker-compose.ports.yml to reach them from the host as well. The
-# console is published on 127.0.0.1 only: it has no login yet. See
-# docs/DOCKER_DESKTOP.md for running the console against nodes started
-# elsewhere.
+# Settings go in a .env file next to this one (see .env.example):
+#   CONSOLE_PORT   host port of the console (default 8080)
+#   CONSOLE_NODES  nodes to read (default: the four services below)
 #
-# Settings read from the environment or a .env file next to this file:
-#   CONSOLE_PORT   host port for the console (default 8080)
-#   CONSOLE_NODES  nodes the console reads, NAME=HOST:PORT,... (default: the
-#                  four services below)
+# The nodes talk on a private network and publish no ports; add
+# -f docker-compose.ports.yml to reach them from the host. The console is
+# published on 127.0.0.1 only: it has no login yet. Steps for Docker Desktop
+# are in docs/DOCKER_DESKTOP.md.
 #
 # Every node must get the same --validators and --alloc, since they make up
 # the genesis. Validator keys come from labels (v0, v1, v2), which is only

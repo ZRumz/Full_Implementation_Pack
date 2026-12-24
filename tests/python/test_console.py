@@ -23,7 +23,9 @@ from agentnet.console.state import (
     Collector,
     ConsoleConfig,
     NodeTarget,
+    connection_report,
     describe_error,
+    parse_nodes,
     summarize_block,
     tx_id,
 )
@@ -336,3 +338,42 @@ def test_unreadable_node_gets_a_docker_hint() -> None:
     assert not n1["reachable"] and "127.0.0.1" in n1["error"]
     err = socket.gaierror(-2, "Name or service not known")
     assert "host.docker.internal" in describe_error(err)
+
+
+def test_parse_nodes_lists_and_ranges() -> None:
+    assert parse_nodes("node-0:7000, node-1:7000") == [
+        NodeTarget("node-0", "node-0", 7000),
+        NodeTarget("node-1", "node-1", 7000),
+    ]
+    assert [t.name for t in parse_nodes("127.0.0.1:7000-7002")] == [
+        "127.0.0.1:7000",
+        "127.0.0.1:7001",
+        "127.0.0.1:7002",
+    ]
+    assert parse_nodes("a=h:1;b=h:2\nc=h:3")[2] == NodeTarget("c", "h", 3)
+    for bad in ["", "node-0", "h:9-7", "x=h:1-3", "a=h:1,a=h:2", "h:1-100"]:
+        with pytest.raises(ValueError):
+            parse_nodes(bad)
+
+
+def test_connection_report_and_check_exit_code() -> None:
+    c, nodes = _cluster()
+    nodes["node-2"].up = False
+    c.poll(NOW)
+    ok, text = connection_report(c)
+    assert not ok
+    lines = text.splitlines()
+    assert lines[0].startswith("OK") and "#10" in lines[0]
+    assert lines[2].startswith("LỖI") and "từ chối" in lines[2]
+    assert lines[-1] == "Đọc được 2/3 node."
+
+
+def test_check_command_against_a_closed_port(capsys: pytest.CaptureFixture[str]) -> None:
+    from agentnet.console.__main__ import main
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    assert main(["--check", "--nodes", f"x=127.0.0.1:{port}"]) == 1
+    out = capsys.readouterr().out
+    assert "LỖI" in out and "Đọc được 0/1 node." in out
