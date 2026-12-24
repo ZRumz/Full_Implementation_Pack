@@ -12,11 +12,13 @@ def metrics() -> ChainMetrics:
     return ChainMetrics(
         height=10,
         tip_hash="00" * 32,
-        tip_timestamp_ms=10_000,
+        tip_slot=12,
+        tip_timestamp_ms=12_000,
+        slot_ms=1_000,
         mempool_size=10,
         mempool_capacity=100,
         fee_floor=4,
         max_block_txs=50,
         validators=VALS,
-        next_proposer=VALS[1],
+        missed_in_a_row={v: 0 for v in VALS},
     )

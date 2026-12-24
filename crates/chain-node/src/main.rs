@@ -32,18 +32,12 @@ struct Args {
     /// Genesis balance as LABEL=AMOUNT; repeat for several.
     #[arg(long = "alloc", default_values_t = ["alice=1000000".to_string()])]
     allocs: Vec<String>,
-    /// Slot length. It is part of the genesis: a validator produces a block
-    /// only once this long has passed since its parent, and every node
-    /// refuses a block that comes sooner. Must be the same on every node.
+    /// Slot length in milliseconds. Part of the genesis: must be the same on
+    /// every node.
     #[arg(long, default_value_t = 1_000)]
     slot_ms: u64,
     #[arg(long, default_value_t = 1)]
     fee_floor: u64,
-    /// Slots the scheduled validator has before the next validator may
-    /// propose in its place, so one silent validator does not halt the
-    /// chain. Part of the genesis; 0 keeps the strict schedule.
-    #[arg(long, default_value_t = 3)]
-    proposer_timeout_slots: u64,
     /// Keep blocks in this directory so a restart resumes from them.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
@@ -82,16 +76,11 @@ async fn main() -> anyhow::Result<()> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut genesis = GenesisConfig::new(validators, allocations);
     genesis.fee_floor = args.fee_floor;
-    // The slot is part of the genesis: every node refuses a block that comes
-    // less than a slot after its parent, and nodes started with different
-    // slots do not peer.
-    genesis.min_block_interval_ms = args.slot_ms;
-    genesis.proposer_timeout_ms = args.proposer_timeout_slots.saturating_mul(args.slot_ms);
+    genesis.slot_ms = args.slot_ms;
 
     let mut cfg = NodeConfig::new(args.listen, genesis);
     cfg.peer_hosts = args.peers;
     cfg.validator = args.key.as_deref().map(Keypair::insecure_from_label);
-    cfg.slot = Duration::from_millis(args.slot_ms);
     cfg.data_dir = args.data_dir;
     let node = Node::start(cfg).await?;
 
@@ -104,8 +93,10 @@ async fn main() -> anyhow::Result<()> {
                     tracing::info!(
                         height = m.height,
                         peers = node.peer_count(),
+                        validators = m.validators.len(),
+                        fee_floor = m.fee_floor,
                         mempool = m.mempool_size,
-                        next = %m.next_proposer,
+                        proposals = m.pending_proposals.len(),
                         "status"
                     );
                 }

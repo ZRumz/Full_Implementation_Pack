@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use chain_core::{Block, Chain, Hash};
+use chain_core::{Block, Chain, Hash, ImportOutcome};
 use tracing::warn;
 
 pub struct BlockStore {
@@ -73,10 +73,22 @@ impl BlockStore {
                     break;
                 }
             };
-            if let Err(e) = chain.import_block(block) {
-                warn!(height = h, error = %e, "invalid stored block; dropping it and later ones");
-                self.truncate_from(h)?;
-                break;
+            match chain.import_block(block) {
+                Ok(ImportOutcome::Extended) => {}
+                Ok(outcome) => {
+                    warn!(
+                        height = h,
+                        ?outcome,
+                        "stored block does not extend the chain; dropping it and later ones"
+                    );
+                    self.truncate_from(h)?;
+                    break;
+                }
+                Err(e) => {
+                    warn!(height = h, error = %e, "invalid stored block; dropping it and later ones");
+                    self.truncate_from(h)?;
+                    break;
+                }
             }
             loaded += 1;
         }
@@ -87,6 +99,24 @@ impl BlockStore {
     pub fn save(&self, block: &Block) -> anyhow::Result<()> {
         let bytes = serde_json::to_vec(block)?;
         write_atomic(&self.path(block.header.height), &bytes)
+    }
+
+    /// Write the canonical blocks of `chain` from height `from` up to its
+    /// tip, and delete any stored block above the tip. Called after the tip
+    /// moves, including after a reorg that replaced blocks from `from` on.
+    pub fn save_canonical(&self, chain: &Chain, from: u64) -> anyhow::Result<()> {
+        let tip = chain.height();
+        for h in from.max(1)..=tip {
+            if let Some(block) = chain.block(h) {
+                self.save(block)?;
+            }
+        }
+        // Stored heights are contiguous, so a file just above the tip is the
+        // only sign that some are left over from a longer branch.
+        if self.path(tip + 1).exists() {
+            self.truncate_from(tip + 1)?;
+        }
+        Ok(())
     }
 
     fn truncate_from(&self, height: u64) -> anyhow::Result<()> {

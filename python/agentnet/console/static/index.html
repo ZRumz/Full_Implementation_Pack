@@ -167,7 +167,7 @@ table{font-size:14px}dl.kv{grid-template-columns:minmax(0,1fr)}}
 
 <section id="v-consensus" aria-labelledby="t-cs" hidden>
   <div class="head"><h1 id="t-cs">Đồng thuận</h1>
-    <p>Node trong repo chạy proof-of-authority xoay vòng: mỗi chiều cao có một validator tới lượt theo thứ tự. Nếu validator đó im lặng quá hạn (mặc định 3 slot), lượt chuyển sang validator kế tiếp, nên một validator vắng mặt không làm dừng chuỗi.</p></div>
+    <p>Node trong repo chạy proof-of-authority theo slot: thời gian chia thành các slot dài bằng nhau, mỗi slot thuộc về một validator theo thứ tự. Validator vắng mặt chỉ để trống slot của mình, các validator khác vẫn tạo block ở slot của họ. Khi hai nhánh cùng tồn tại, node chọn nhánh dài hơn. Chuỗi đếm số slot mỗi validator lỡ liên tiếp, và việc thay validator đi qua phiếu bầu trên chuỗi.</p></div>
   <div class="notice">DAG Narwhal/Bullshark và checkpoint PBFT (ARCH-BASELINE-002 mục 4) chưa có trong code, nên bảng không vẽ DAG hay pha PBFT. Block ở đây đã được node thực thi (COMMITTED cục bộ). Chưa có mức FINAL, nên không block nào được ghi là hoàn tất.</div>
   <div class="card" style="margin-bottom:16px"><div class="ch"><h2>Lịch slot theo block</h2><span class="mute" id="csNote"></span></div>
     <svg class="lanes" id="lanes" role="img" aria-label="Các block gần nhất theo validator đề xuất"></svg>
@@ -282,14 +282,14 @@ function vOverview(){
   const n=N(),pend=D.proposals.filter(p=>p.state==='awaiting-approval'),open=D.incidents.filter(i=>i.status!=='resolved');
   const stall=open.find(i=>i.detector==='chain-stall');
   $('t-ov').textContent=!n.reference?'Không đọc được node nào':stall?'Chuỗi đang dừng':pend.length?`Mạng đang chạy, ${pend.length} đề xuất AI chờ người duyệt`:'Mạng đang chạy, không có việc chờ';
-  $('ovSub').textContent=n.reference?`Đọc ${n.nodes_reachable} trên ${n.nodes_total} node, tham chiếu theo ${n.reference}. Đồng thuận hiện tại là PoA xoay vòng với ${n.validators.length} validator; validator vắng mặt bị bỏ lượt sau thời hạn chờ, chuỗi vẫn chạy.`:'Bảng đang thử đọc: '+D.nodes.map(x=>x.name+' ('+x.endpoint+'): '+(x.error||'chưa có kết quả')).join('; ')+'. Xem docs/DOCKER_DESKTOP.md.';
+  $('ovSub').textContent=n.reference?`Đọc ${n.nodes_reachable} trên ${n.nodes_total} node, tham chiếu theo ${n.reference}. Đồng thuận hiện tại là PoA theo slot với ${n.validators.length} validator; validator vắng mặt chỉ để trống slot của mình, chuỗi vẫn chạy.`:'Bảng đang thử đọc: '+D.nodes.map(x=>x.name+' ('+x.endpoint+'): '+(x.error||'chưa có kết quả')).join('; ')+'. Xem docs/DOCKER_DESKTOP.md.';
   const slow=n.tip_age_ms!=null&&n.slot_ms&&n.tip_age_ms>Math.max(5*n.slot_ms,10000);
   const mp=n.mempool_capacity?n.mempool_size/n.mempool_capacity:0;
   $('ovRo').innerHTML=[
    ['big','Chiều cao','#'+fmt(n.height),`COMMITTED trên ${esc(n.reference||'–')} · chưa có FINAL`],
    [slow?'bad':'','Block mới nhất',n.tip_age_ms==null?'–':dur(n.tip_age_ms)+' trước',`slot ${fmt(n.slot_ms)} ms · ${n.blocks_per_min??'–'} block/phút`],
    [n.nodes_reachable<n.nodes_total?'bad':'','Node trả lời',`${n.nodes_reachable} / ${n.nodes_total}`,'qua get_metrics'],
-   ['','Validator',String(n.validators?.length??'–'),'tới lượt: '+esc(n.next_proposer_label||short(n.next_proposer))],
+   ['','Validator',String(n.validators?.length??'–'),'giữ slot hiện tại: '+esc(n.next_proposer_label||short(n.next_proposer))],
    [pend.length?'bad':'','Chờ duyệt',String(pend.length),`mempool ${Math.round(mp*100)}% · sàn phí ${fmt(n.fee_floor)}`]]
    .map(([c,k,v,d])=>`<div class="${c}"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`).join('');
   const q=D.proposals.filter(p=>p.active).slice(0,5);
@@ -323,7 +323,7 @@ function vConsensus(){
     if(b.gap_ms!=null&&n.slot_ms&&b.gap_ms>1.5*n.slot_ms&&k>0)o+=`<line x1="${X(k)-cw/2}" x2="${X(k)-cw/2}" y1="${padT-4}" y2="${padT+rowH*vs.length}" stroke="var(--acc)" stroke-width="2"><title>Cách block trước ${fmt(b.gap_ms)} ms</title></line>`;
     o+=`<circle cx="${X(k)}" cy="${Y(r)}" r="${b.txs?6:4.5}" fill="${b.txs?'var(--ink)':'var(--panel)'}" stroke="var(--ink)" stroke-width="2"><title>#${b.height} · ${b.txs} giao dịch</title></circle>`});
   const nxt=row[n.next_proposer];
-  if(nxt!=null)o+=`<circle cx="${W-10}" cy="${Y(nxt)}" r="7" fill="none" stroke="var(--acc)" stroke-width="3" stroke-dasharray="3 3"><title>Tới lượt</title></circle><text x="${W-10}" y="${padT-8}" font-size="13" text-anchor="end" fill="var(--acc)" font-weight="600">tới lượt</text>`;
+  if(nxt!=null)o+=`<circle cx="${W-10}" cy="${Y(nxt)}" r="7" fill="none" stroke="var(--acc)" stroke-width="3" stroke-dasharray="3 3"><title>Giữ slot hiện tại</title></circle><text x="${W-10}" y="${padT-8}" font-size="13" text-anchor="end" fill="var(--acc)" font-weight="600">slot hiện tại</text>`;
   if(!bl.length)o+=`<text x="${padL}" y="${padT+10}" font-size="14" fill="var(--mute)">Chưa có block nào ngoài genesis.</text>`;
   svg.innerHTML=o;
   $('tipT').innerHTML=D.nodes.map(x=>`<tr><td><b>${esc(x.name)}</b>${x.is_reference?' <span class="tag k">tham chiếu</span>':''}</td><td class="num">${x.reachable?'#'+fmt(x.height):'–'}</td><td><code>${x.reachable?esc(short(x.tip_hash)):'–'}</code></td><td class="num">${x.lag??'–'}</td><td>${!x.reachable?'<span class="tag c">Không đọc được</span>':x.genesis_ok===false?'<span class="tag c">Genesis khác</span>':x.lag===0&&x.tip_hash!==n.tip_hash?'<span class="tag c">Khác hash</span>':x.lag===0?'<span class="tag ok">Khớp</span>':'<span class="tag w">Đang theo sau</span>'}</td></tr>`).join('');
@@ -391,9 +391,9 @@ async function openBlock(h){
 }
 function vValidators(){
   const n=N();
-  $('vaSub').textContent=`${D.validators.length} validator trong lịch slot, theo thứ tự đề xuất. Tới lượt: ${n.next_proposer_label||short(n.next_proposer)}. Danh sách đọc từ ${n.reference||'–'}; chưa có stake, uy tín hay epoch trong node này.`;
-  const ST={ok:['ok','Đang tạo block'],offline:['c','Node không trả lời'],'missing-slot':['c','Lỡ slot, chuỗi đang chờ'],skipping:['w','Bỏ lượt gần đây'],'no-node':['w','Không node nào console đọc giữ khóa này']};
-  $('vaT').innerHTML=D.validators.map(v=>{const s=ST[v.status]||['',v.status];return`<tr><td class="num">${v.slot}${v.is_next?' <span class="tag k">tới lượt</span>':''}</td><td><code>${esc(short(v.address))}</code></td><td>${esc(v.label||'–')}</td><td><span class="tag ${s[0]}">${s[1]}</span></td><td class="num">${fmt(v.blocks)}</td><td><span class="mini"><i style="width:${Math.round(v.share*100)}%"></i></span> ${Math.round(v.share*100)}%</td><td>${v.last_height!=null?'#'+fmt(v.last_height)+' · '+ago(v.last_ms,D.now_ms):'–'}</td></tr>`}).join('')||'<tr><td colspan="7" class="empty">Chưa đọc được validator set.</td></tr>';
+  $('vaSub').textContent=`${D.validators.length} validator trong lịch slot, theo thứ tự slot. Giữ slot hiện tại: ${n.next_proposer_label||short(n.next_proposer)}. Danh sách đọc từ ${n.reference||'–'}; chưa có stake, uy tín hay epoch trong node này.`;
+  const ST={ok:['ok','Đang tạo block'],offline:['c','Node không trả lời'],'missing-slots':['w','Lỡ slot liên tiếp'],'no-node':['w','Không node nào console đọc giữ khóa này']};
+  $('vaT').innerHTML=D.validators.map(v=>{const s=ST[v.status]||['',v.status];return`<tr><td class="num">${v.slot}${v.is_next?' <span class="tag k">slot hiện tại</span>':''}</td><td><code>${esc(short(v.address))}</code></td><td>${esc(v.label||'–')}</td><td><span class="tag ${s[0]}">${s[1]}</span></td><td class="num">${fmt(v.blocks)}</td><td><span class="mini"><i style="width:${Math.round(v.share*100)}%"></i></span> ${Math.round(v.share*100)}%</td><td>${v.last_height!=null?'#'+fmt(v.last_height)+' · '+ago(v.last_ms,D.now_ms):'–'}</td></tr>`}).join('')||'<tr><td colspan="7" class="empty">Chưa đọc được validator set.</td></tr>';
 }
 function vInfra(){
   $('nodeT').innerHTML=D.nodes.map(x=>`<tr><td><b>${esc(x.name)}</b>${x.is_reference?' <span class="tag k">tham chiếu</span>':''}</td><td><code>${esc(x.endpoint)}</code></td><td>${x.reachable?'<span class="tag ok">Trả lời</span>':`<span class="tag c">Không trả lời</span><br><span class="mute" style="font-size:13px">${esc(x.error||'')}${x.last_seen_ms?' · lần cuối '+ago(x.last_seen_ms,D.now_ms):''}</span>`}</td><td class="num">${x.latency_ms!=null?x.latency_ms+' ms':'–'}</td><td class="num">${x.height!=null?'#'+fmt(x.height):'–'}</td><td>${x.validator?'validator <code>'+esc(short(x.validator))+'</code>':'chỉ theo dõi'}</td><td>${x.reachable?x.peers.length+' peer':'–'}</td><td>${x.started_ms?ago(x.started_ms,D.now_ms):'–'}</td></tr>`).join('');

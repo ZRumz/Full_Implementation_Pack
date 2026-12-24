@@ -10,15 +10,23 @@ from agentnet.agents import FeeAgent, LivenessAgent, ModelAgent
 from agentnet.agents.model import parse_actions
 
 
-def test_liveness_needs_consecutive_strikes(metrics):
-    a = LivenessAgent(stall_ms=5_000, strikes=2)
-    assert a.observe(metrics, 12_000) == []  # not stalled yet
-    assert a.observe(metrics, 16_000) == []  # strike 1
-    out = a.observe(metrics, 17_000)  # strike 2
+def test_liveness_flags_serial_absentee_with_cooldown(metrics):
+    a = LivenessAgent(max_missed=3, cooldown_ms=10_000)
+    assert a.observe(metrics, 0) == []
+    absent = dataclasses.replace(metrics, missed_in_a_row={**metrics.missed_in_a_row, VALS[1]: 2})
+    assert a.observe(absent, 0) == []
+    absent = dataclasses.replace(metrics, missed_in_a_row={**metrics.missed_in_a_row, VALS[1]: 3})
+    out = a.observe(absent, 1_000)
     assert out == [RemoveValidator(VALS[1], reason=out[0].reason)]
-    # recovery resets the count
-    assert a.observe(dataclasses.replace(metrics, tip_timestamp_ms=17_000), 18_000) == []
-    assert a.observe(metrics, 30_000) == []
+    assert "3 slots" in out[0].reason
+    assert a.observe(absent, 5_000) == []  # cooling down
+    assert len(a.observe(absent, 11_000)) == 1
+
+
+def test_liveness_ignores_non_members(metrics):
+    stranger = "ab" * 32
+    m = dataclasses.replace(metrics, missed_in_a_row={stranger: 99})
+    assert LivenessAgent().observe(m, 0) == []
 
 
 def test_fee_agent(metrics):

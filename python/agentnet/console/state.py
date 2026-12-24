@@ -250,6 +250,9 @@ class ConsoleConfig:
     #: Tip older than this many slots counts as a stall (at least 10 s).
     stall_slots: int = 5
     lag_blocks: int = 5
+    #: Slots a validator may miss in a row, by the chain's own count, before
+    #: the console opens an incident.
+    missed_slots: int = 2
     approvals: Approvals = field(default_factory=Approvals)
     rpc_timeout_s: float = 1.5
     #: How long one round of the poll loop waits for the nodes. A node that
@@ -477,11 +480,10 @@ class Collector:
             stall_ms = max(self.config.stall_slots * slot, 10_000)
             age = t - m.tip_timestamp_ms
             if age > stall_ms:
-                who = labels.get(m.next_proposer, m.next_proposer[:12])
                 active["chain-stall"] = (
                     "chain-stall",
                     1,
-                    f"Chuỗi dừng ở #{m.height}: tới lượt {who} nhưng không có block mới",
+                    f"Chuỗi dừng ở #{m.height}: không validator nào tạo block mới",
                 )
             u = m.mempool_utilization
             if u >= 0.9:
@@ -510,15 +512,14 @@ class Collector:
                         1,
                         f"Hai node có block khác nhau ở cùng chiều cao #{m.height}",
                     )
-            window = 2 * len(m.validators)
-            for addr, count in self.skipped_turns(m, window).items():
-                if count:
+            for addr, count in m.missed_in_a_row.items():
+                if count >= self.config.missed_slots:
                     who = labels.get(addr, addr[:12])
-                    active[f"skipped:{addr}"] = (
-                        "skipped-turn",
+                    active[f"missed:{addr}"] = (
+                        "missed-slots",
                         2,
-                        f"{who} bỏ lượt {count} lần trong {window} block gần nhất; "
-                        "validator kế tiếp đã tạo block thay",
+                        f"{who} lỡ slot của mình liên tiếp; "
+                        "các validator khác vẫn tạo block ở slot của họ",
                     )
             if len(self.nodes) > 1:
                 for n in live:
@@ -550,7 +551,7 @@ class Collector:
         del self.incidents[:-200]
 
     def _related_proposal(self, inc: Incident) -> str | None:
-        if inc.detector != "chain-stall":
+        if inc.detector not in ("chain-stall", "missed-slots"):
             return inc.proposal
         live = [
             p
@@ -628,8 +629,9 @@ class Collector:
             "tip_hash": m.tip_hash,
             "tip_timestamp_ms": m.tip_timestamp_ms,
             "tip_age_ms": t - m.tip_timestamp_ms,
-            "next_proposer": m.next_proposer,
-            "next_proposer_label": labels.get(m.next_proposer),
+            "next_proposer": slot_owner(m, t),
+            "next_proposer_label": labels.get(slot_owner(m, t)),
+            "tip_slot": m.tip_slot,
             "validators": list(m.validators),
             "fee_floor": m.fee_floor,
             "mempool_size": m.mempool_size,
@@ -671,21 +673,6 @@ class Collector:
             "is_reference": n.target.name == self.reference,
         }
 
-    def skipped_turns(self, m: ChainMetrics, window: int) -> dict[str, int]:
-        """How often each validator's scheduled turn went to the next
-        validator, over the last ``window`` blocks. The scheduled proposer
-        of height ``h`` is ``validators[h % len]``; a block from anyone else
-        means the turn moved on because that validator was silent."""
-        vals = m.validators
-        out = dict.fromkeys(vals, 0)
-        if not vals:
-            return out
-        for h in sorted(self.blocks)[-window:]:
-            scheduled = vals[h % len(vals)]
-            if h > 0 and self.blocks[h]["proposer"] != scheduled:
-                out[scheduled] += 1
-        return out
-
     def _validators(
         self, t: int, m: ChainMetrics | None, labels: dict[str, str]
     ) -> list[dict[str, Any]]:
@@ -697,9 +684,7 @@ class Collector:
             last[b["proposer"]] = b
         holder = {n.info.validator: n for n in self.nodes.values() if n.info and n.info.validator}
         total = sum(m.blocks_by_proposer.values()) or 1
-        stalled = self.nodes[self.reference].info if self.reference else None
-        stall_ms = max(self.config.stall_slots * (stalled.slot_ms if stalled else 1000), 10_000)
-        skipped = self.skipped_turns(m, 2 * len(m.validators))
+        owner = slot_owner(m, t)
         out = []
         for i, addr in enumerate(m.validators):
             node = holder.get(addr)
@@ -707,10 +692,8 @@ class Collector:
                 status = "no-node"
             elif not node.reachable:
                 status = "offline"
-            elif addr == m.next_proposer and t - m.tip_timestamp_ms > stall_ms:
-                status = "missing-slot"
-            elif skipped.get(addr):
-                status = "skipping"
+            elif m.missed_in_a_row.get(addr, 0) >= self.config.missed_slots:
+                status = "missing-slots"
             else:
                 status = "ok"
             lb = last.get(addr)
@@ -721,11 +704,11 @@ class Collector:
                     "slot": i,
                     "blocks": m.blocks_by_proposer.get(addr, 0),
                     "share": round(m.blocks_by_proposer.get(addr, 0) / total, 4),
-                    "is_next": addr == m.next_proposer,
+                    "is_next": addr == owner,
                     "last_height": lb["height"] if lb else None,
                     "last_ms": lb["timestamp_ms"] if lb else None,
                     "status": status,
-                    "skipped": skipped.get(addr, 0),
+                    "missed": m.missed_in_a_row.get(addr, 0),
                 }
             )
         return out
@@ -793,16 +776,26 @@ def _limits_dict(policy: Policy) -> dict[str, Any]:
     return d
 
 
+def slot_owner(m: ChainMetrics, t_ms: int) -> str:
+    """The validator that owns the slot ``t_ms`` falls in, by the node's
+    schedule ``validators[slot % n]``."""
+    if not m.validators:
+        return ""
+    return m.validators[(t_ms // max(m.slot_ms, 1)) % len(m.validators)]
+
+
 def summarize_block(b: dict[str, Any]) -> dict[str, Any]:
     h = b["header"]
     return {
         "height": int(h["height"]),
         "hash": block_hash(h),
         "parent": h["parent"],
+        "slot": int(h["slot"]),
         "timestamp_ms": int(h["timestamp_ms"]),
         "proposer": h["proposer"],
         "tx_root": h["tx_root"],
         "txs": len(b.get("txs", [])),
+        "votes": len(b.get("votes", [])),
         "fees": sum(int(tx["fee"]) for tx in b.get("txs", [])),
     }
 

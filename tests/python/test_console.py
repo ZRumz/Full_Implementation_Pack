@@ -41,14 +41,16 @@ def _metrics(height: int = 10, tip_ms: int = NOW, tip: str = "77" * 32, **kw: An
     return ChainMetrics(
         height=height,
         tip_hash=tip,
+        tip_slot=tip_ms // 1000,
         tip_timestamp_ms=tip_ms,
+        slot_ms=1000,
         mempool_size=kw.get("mempool_size", 0),
         mempool_capacity=100,
         fee_floor=1,
         max_block_txs=10,
         validators=VALS,
-        next_proposer=kw.get("next_proposer", VALS[(height + 1) % 3]),
         blocks_by_proposer={v: 3 for v in VALS},
+        missed_in_a_row=kw.get("missed", {v: 0 for v in VALS}),
         total_supply=1000,
     )
 
@@ -58,11 +60,14 @@ def _block(height: int, proposer: str) -> dict[str, Any]:
         "header": {
             "height": height,
             "parent": "00" * 32,
+            "slot": (NOW - (10 - height) * 1000) // 1000,
             "timestamp_ms": NOW - (10 - height) * 1000,
             "tx_root": "00" * 32,
+            "gov_root": "00" * 32,
             "proposer": proposer,
         },
         "txs": [],
+        "votes": [],
         "signature": "ab" * 64,
     }
 
@@ -145,34 +150,48 @@ def test_healthy_cluster_has_no_incidents_and_labels_validators() -> None:
 def test_stopped_validator_opens_incidents_and_policy_blocks_removal() -> None:
     c, nodes = _cluster()
     c.poll(NOW)
-    # node-2 stops; it held the next slot, so the chain stalls at height 10
+    # node-2 stops; the others go on in their own slots, and the chain counts
+    # the slots node-2 misses
     nodes["node-2"].up = False
-    stalled = _metrics(tip_ms=NOW, next_proposer=VALS[2])
-    for n in nodes.values():
-        n.metrics = stalled
     for k in range(1, 5):
-        c.poll(NOW + 10_000 + k * 2_000)
-    s = c.snapshot(NOW + 18_000)
+        missing = _metrics(height=10 + k, tip_ms=NOW + k * 1000, missed={VALS[2]: k})
+        for n in nodes.values():
+            n.metrics = missing
+        c.poll(NOW + k * 1000 + 100)
+    s = c.snapshot(NOW + 4_100)
     detectors = {i["detector"]: i for i in s["incidents"] if i["status"] == "open"}
-    assert set(detectors) == {"node-unreachable", "chain-stall"}
+    assert set(detectors) == {"node-unreachable", "missed-slots"}
     assert detectors["node-unreachable"]["severity"] == 1  # it was a validator
-    assert "node-2" in detectors["chain-stall"]["title"]
+    assert "node-2" in detectors["missed-slots"]["title"]
     (prop,) = s["proposals"]
     assert prop["kind"] == "remove_validator" and prop["target"] == VALS[2]
     # three validators is the policy minimum, so removal is refused
     assert prop["state"] == "blocked" and "below 3" in prop["policy_reason"]
-    assert detectors["chain-stall"]["proposal"] == prop["id"]
-    assert {v["label"]: v["status"] for v in s["validators"]}["node-2"] == "offline"
+    assert detectors["missed-slots"]["proposal"] == prop["id"]
+    vals = {v["label"]: v for v in s["validators"]}
+    assert vals["node-2"]["status"] == "offline" and vals["node-2"]["missed"] == 4
 
-    # node-2 comes back and the chain moves on: incidents close by themselves
+    # node-2 comes back and produces again: incidents close by themselves
     nodes["node-2"].up = True
-    moving = _metrics(height=12, tip_ms=NOW + 20_000)
+    back = _metrics(height=16, tip_ms=NOW + 6_000)
     for n in nodes.values():
-        n.metrics = moving
-    c.poll(NOW + 20_500)
-    s = c.snapshot(NOW + 20_500)
+        n.metrics = back
+    c.poll(NOW + 6_500)
+    s = c.snapshot(NOW + 6_500)
     assert all(i["status"] == "resolved" for i in s["incidents"])
     assert any("đóng" in a["text"] for a in s["audit"])
+
+
+def test_no_new_block_opens_a_chain_stall() -> None:
+    c, nodes = _cluster()
+    c.poll(NOW)
+    c.poll(NOW + 12_000)
+    stall = [i for i in c.snapshot(NOW + 12_000)["incidents"] if i["detector"] == "chain-stall"]
+    assert len(stall) == 1 and "#10" in stall[0]["title"]
+    for n in nodes.values():
+        n.metrics = _metrics(height=11, tip_ms=NOW + 12_500)
+    c.poll(NOW + 13_000)
+    assert all(i["status"] == "resolved" for i in c.snapshot(NOW + 13_000)["incidents"])
 
 
 def test_lag_divergence_and_mempool_detectors() -> None:
@@ -216,7 +235,8 @@ def test_block_hash_and_tx_id_match_the_rust_ledger() -> None:
     chain = chain_mod.Chain([v.address for v in vals], {alice.address: 1000})
     tid = chain.submit_transfer(alice, vals[0].address, 10, 1, 0)
     by = {v.address: v for v in vals}
-    block = json.loads(chain.produce_block(by[chain.next_proposer], 5))
+    ts = 5_000
+    block = json.loads(chain.produce_block(by[chain.slot_owner(ts // chain.slot_ms)], ts))
     assert block_hash(block["header"]) == ChainMetrics.from_json(chain.metrics_json()).tip_hash
     assert tx_id(block["txs"][0]) == tid
     assert summarize_block(block)["fees"] == 1
@@ -436,18 +456,3 @@ def test_a_read_that_never_ends_counts_as_unreachable() -> None:
         release.set()
     c.poll(NOW + 2000)  # the late answer arrives and the node is back
     assert c.nodes["node-2"].reachable
-
-
-def test_skipped_turns_raise_an_incident() -> None:
-    c, nodes = _cluster()
-    c.poll(NOW)
-    nodes["node-2"].up = False
-    c.poll(NOW + 1_000)
-    # node-2's turns (h % 3 == 2) went to node-0 instead
-    for h in (8, 5):
-        c.blocks[h]["proposer"] = VALS[0]
-    c._detect(NOW)
-    s = c.snapshot(NOW)
-    skipped = [i for i in s["incidents"] if i["detector"] == "skipped-turn"]
-    assert len(skipped) == 1 and "node-2" in skipped[0]["title"]
-    assert {v["label"]: v["skipped"] for v in s["validators"]}["node-2"] == 2

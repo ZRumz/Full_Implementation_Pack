@@ -39,9 +39,9 @@ chạy ở thư mục gốc của repo.
    Kết quả đúng có 4 dòng `OK` và dòng `Đọc được 4/4 node.` Mỗi dòng `LỖI` ghi
    lý do; xem mục "Khi có lỗi" bên dưới.
 
-Thử một validator ngừng: chuỗi vẫn chạy, vì sau 3 slot (khoảng 3 giây) lượt
-của node-2 chuyển cho validator kế tiếp. Bảng báo node-2 không trả lời và bị bỏ
-lượt.
+Thử một validator ngừng: chuỗi vẫn chạy, vì mỗi slot thuộc về một validator và
+node-0, node-1 vẫn tạo block ở slot của họ; chỉ slot của node-2 bị trống. Bảng
+báo node-2 không trả lời, rồi sau hai slot báo node-2 lỡ slot liên tiếp.
 
 ```bash
 docker compose stop node-2
@@ -61,7 +61,7 @@ docker compose down
 ```
 
 Xoá hết dữ liệu và bắt đầu chuỗi mới. Cần làm khi đổi `--validators`,
-`--alloc`, `--slot-ms` hoặc `--proposer-timeout-slots`, vì các giá trị này tạo
+`--alloc` hoặc `--slot-ms`, vì các giá trị này tạo
 nên genesis; node báo lỗi có `down -v` nếu dữ liệu cũ thuộc genesis khác:
 
 ```bash
