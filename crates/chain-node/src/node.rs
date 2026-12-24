@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,6 +17,7 @@ use tracing::{debug, info, warn};
 use crate::protocol::{
     read_message, write_message, Message, NodeInfo, MAX_BLOCKS_PER_REPLY, PROTOCOL_VERSION,
 };
+use crate::store::BlockStore;
 
 /// Blocks stamped further than this into the future are dropped.
 pub const MAX_CLOCK_DRIFT_MS: u64 = 5_000;
@@ -42,6 +44,9 @@ pub struct NodeConfig {
     /// long has passed since the timestamp of the block it builds on.
     pub slot: Duration,
     pub max_peers: usize,
+    /// Directory to keep blocks in across restarts. `None` keeps them in
+    /// memory only.
+    pub data_dir: Option<PathBuf>,
 }
 
 impl NodeConfig {
@@ -54,6 +59,7 @@ impl NodeConfig {
             validator: None,
             slot: Duration::from_millis(1_000),
             max_peers: 32,
+            data_dir: None,
         }
     }
 }
@@ -82,13 +88,27 @@ struct Shared {
     validator: Option<Address>,
     slot: Duration,
     started_ms: u64,
+    store: Option<BlockStore>,
+    /// Whether this node was given peers to dial. Such a validator waits to
+    /// hear from one before producing, so that after a restart it does not
+    /// build on a stale tip.
+    expects_peers: bool,
     tasks: Mutex<JoinSet<()>>,
 }
 
 impl Node {
     pub async fn start(cfg: NodeConfig) -> anyhow::Result<Node> {
-        let chain = Chain::new(cfg.genesis)?;
+        let mut chain = Chain::new(cfg.genesis)?;
         let genesis = chain.block(0).expect("genesis").hash();
+        let store = match &cfg.data_dir {
+            Some(dir) => {
+                let store = BlockStore::open(dir, genesis)?;
+                let loaded = store.load_into(&mut chain)?;
+                info!(dir = %dir.display(), loaded, height = chain.height(), "loaded stored blocks");
+                Some(store)
+            }
+            None => None,
+        };
         let listener = TcpListener::bind(cfg.listen).await?;
         let local_addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -102,6 +122,8 @@ impl Node {
             validator: cfg.validator.as_ref().map(Keypair::address),
             slot: cfg.slot,
             started_ms: now_ms(),
+            store,
+            expects_peers: !cfg.peers.is_empty() || !cfg.peer_hosts.is_empty(),
             tasks: Mutex::new(JoinSet::new()),
         });
         info!(%local_addr, genesis = %genesis, "node listening");
@@ -422,7 +444,23 @@ impl Shared {
         self.note_peer_height(h);
         let mut chain = self.chain();
         let ours = chain.height();
-        if h <= ours {
+        if h < ours {
+            return;
+        }
+        if h == ours {
+            // A competitor for our tip: take it if the fork-choice rule picks
+            // it, so every node settles on the same block for this height.
+            if chain.prefers_over_tip(&block) {
+                match chain.replace_tip(block.clone()) {
+                    Ok(old) => {
+                        self.persist(&block);
+                        drop(chain);
+                        info!(height = h, replaced = %old.hash(), "switched to a competing block");
+                        self.broadcast(Message::Block { block }, Some(from));
+                    }
+                    Err(e) => warn!(height = h, error = %e, "rejected competing block"),
+                }
+            }
             return;
         }
         if h > ours + 1 {
@@ -438,9 +476,21 @@ impl Shared {
         }
         match chain.import_block(block.clone()) {
             Ok(()) => {
+                self.persist(&block);
                 drop(chain);
                 debug!(height = h, "imported gossiped block");
                 self.broadcast(Message::Block { block }, Some(from));
+            }
+            Err(ChainError::BadParent) => {
+                // The peer built on another block for our tip's height. Ask
+                // for it from that height, so the fork-choice rule can
+                // compare the two.
+                drop(chain);
+                self.seen().remove(&hash);
+                let _ = reply.try_send(Message::GetBlocks {
+                    from: ours,
+                    limit: MAX_BLOCKS_PER_REPLY,
+                });
             }
             Err(e) => warn!(height = h, error = %e, "rejected gossiped block"),
         }
@@ -452,15 +502,40 @@ impl Shared {
         let mut all_ok = true;
         for block in blocks {
             let h = block.header.height;
-            if h <= chain.height() {
+            if h < chain.height() {
                 continue;
             }
             let hash = block.hash();
-            if let Err(e) = chain.import_block(block) {
+            if h == chain.height() {
+                if chain.prefers_over_tip(&block) && chain.replace_tip(block.clone()).is_ok() {
+                    info!(height = h, "sync: switched to a competing block");
+                    self.persist(&block);
+                    self.seen().insert(hash);
+                }
+                continue;
+            }
+            if let Err(e) = chain.import_block(block.clone()) {
+                if e == ChainError::BadParent && h == chain.height() + 1 {
+                    // The peer's chain has another block at our tip's
+                    // height. Fetch from that height so the fork-choice rule
+                    // can compare the two.
+                    let from = chain.height();
+                    drop(chain);
+                    debug!(
+                        height = h,
+                        "sync: our tip differs from the peer's; fetching theirs"
+                    );
+                    let _ = reply.try_send(Message::GetBlocks {
+                        from,
+                        limit: MAX_BLOCKS_PER_REPLY,
+                    });
+                    return;
+                }
                 warn!(height = h, error = %e, "sync: rejected block");
                 all_ok = false;
                 break;
             }
+            self.persist(&block);
             self.seen().insert(hash);
         }
         let height = chain.height();
@@ -470,6 +545,14 @@ impl Shared {
                 from: height + 1,
                 limit: MAX_BLOCKS_PER_REPLY,
             });
+        }
+    }
+
+    fn persist(&self, block: &Block) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.save(block) {
+                warn!(height = block.header.height, error = %e, "could not store block");
+            }
         }
     }
 
@@ -504,20 +587,34 @@ impl Shared {
             tick.tick().await;
             let block = {
                 let mut chain = self.chain();
-                if chain.next_proposer() != me {
+                let now = now_ms();
+                let wait_ms = slot_ms.max(chain.min_block_interval_ms());
+                if now < chain.tip().header.timestamp_ms.saturating_add(wait_ms) {
+                    continue;
+                }
+                // The turn moves on to the next validator when the scheduled
+                // one stays silent past the genesis proposer timeout.
+                if chain.proposer_at(now) != me {
                     continue;
                 }
                 if chain.height() < self.best_peer_height.load(Ordering::Relaxed) {
                     debug!("behind peers; syncing before producing");
                     continue;
                 }
-                let now = now_ms();
-                let wait_ms = slot_ms.max(chain.min_block_interval_ms());
-                if now < chain.tip().header.timestamp_ms.saturating_add(wait_ms) {
+                // Just started and no peer has said hello yet: wait a while
+                // to learn the network's height before producing on our own.
+                if self.expects_peers
+                    && self.peers.lock().unwrap().is_empty()
+                    && now < self.started_ms.saturating_add(10 * slot_ms)
+                {
                     continue;
                 }
-                let ts = now.max(chain.tip().header.timestamp_ms + 1);
-                chain.produce_block(&kp, ts)
+                let ts = now;
+                let block = chain.produce_block(&kp, ts);
+                if let Ok(b) = &block {
+                    self.persist(b);
+                }
+                block
             };
             match block {
                 Ok(block) => {

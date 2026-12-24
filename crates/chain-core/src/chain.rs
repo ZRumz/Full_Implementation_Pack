@@ -24,6 +24,14 @@ pub struct GenesisConfig {
     /// the same.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_block_interval_ms: u64,
+    /// How long the scheduled proposer has, after `min_block_interval_ms`,
+    /// before the next validator in the schedule may propose in its place.
+    /// Each further `proposer_timeout_ms` moves the turn on by one more
+    /// validator, so one silent validator no longer halts the chain. `0`
+    /// keeps the strict schedule. Left out of the genesis commitment when
+    /// `0`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub proposer_timeout_ms: u64,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -40,6 +48,7 @@ impl GenesisConfig {
             mempool_size: 10_000,
             fee_floor: 1,
             min_block_interval_ms: 0,
+            proposer_timeout_ms: 0,
         }
     }
 
@@ -83,7 +92,11 @@ pub struct Chain {
     mempool: Mempool,
     max_block_txs: usize,
     min_block_interval_ms: u64,
+    proposer_timeout_ms: u64,
     blocks_by_proposer: BTreeMap<Address, u64>,
+    /// State before the tip was applied, so a competing block for the tip's
+    /// height can replace it (see [`Chain::replace_tip`]).
+    parent_state: Option<(Ledger, BTreeMap<Address, u64>)>,
 }
 
 impl Chain {
@@ -114,7 +127,9 @@ impl Chain {
             mempool: Mempool::new(cfg.mempool_size, cfg.fee_floor),
             max_block_txs: cfg.max_block_txs,
             min_block_interval_ms: cfg.min_block_interval_ms,
+            proposer_timeout_ms: cfg.proposer_timeout_ms,
             blocks_by_proposer: BTreeMap::new(),
+            parent_state: None,
         })
     }
 
@@ -125,6 +140,30 @@ impl Chain {
     /// Least time between a block and its parent, from the genesis.
     pub fn min_block_interval_ms(&self) -> u64 {
         self.min_block_interval_ms
+    }
+
+    /// Time the scheduled proposer has before the turn moves on, from the
+    /// genesis. `0` means the turn never moves on.
+    pub fn proposer_timeout_ms(&self) -> u64 {
+        self.proposer_timeout_ms
+    }
+
+    /// How many times the turn has moved on for a block stamped `ts` on a
+    /// parent stamped `parent_ts`. Round 0 is the scheduled proposer.
+    pub fn round_at(&self, parent_ts: u64, ts: u64) -> u64 {
+        if self.proposer_timeout_ms == 0 {
+            return 0;
+        }
+        ts.saturating_sub(parent_ts)
+            .saturating_sub(self.min_block_interval_ms)
+            / self.proposer_timeout_ms
+    }
+
+    /// Who may propose the next block if it is stamped `ts`.
+    pub fn proposer_at(&self, ts: u64) -> Address {
+        let round = self.round_at(self.tip().header.timestamp_ms, ts);
+        self.validators
+            .proposer_for((self.height() + 1).wrapping_add(round))
     }
 
     pub fn tip(&self) -> &Block {
@@ -155,11 +194,11 @@ impl Chain {
         self.mempool.insert(tx)
     }
 
-    /// Build, sign and import the next block. Fails unless `kp` is the
-    /// scheduled proposer for the next height.
+    /// Build, sign and import the next block. Fails unless `kp` holds the
+    /// turn for the next height at `timestamp_ms` (see [`Chain::proposer_at`]).
     pub fn produce_block(&mut self, kp: &Keypair, timestamp_ms: u64) -> Result<Block> {
         let height = self.height() + 1;
-        let expected = self.validators.proposer_for(height);
+        let expected = self.proposer_at(timestamp_ms);
         if kp.address() != expected {
             return Err(ChainError::WrongProposer {
                 expected: expected.to_hex(),
@@ -203,7 +242,8 @@ impl Chain {
                 got: h.timestamp_ms,
             });
         }
-        let expected = self.validators.proposer_for(h.height);
+        let round = self.round_at(tip.header.timestamp_ms, h.timestamp_ms);
+        let expected = self.validators.proposer_for(h.height.wrapping_add(round));
         if h.proposer != expected {
             return Err(ChainError::WrongProposer {
                 expected: expected.to_hex(),
@@ -224,13 +264,73 @@ impl Chain {
         for tx in &block.txs {
             next.apply(tx, &h.proposer)?;
         }
-        self.ledger = next;
+        let before = std::mem::replace(&mut self.ledger, next);
+        self.parent_state = Some((before, self.blocks_by_proposer.clone()));
         for tx in &block.txs {
             self.mempool.remove(&tx.id());
         }
         *self.blocks_by_proposer.entry(h.proposer).or_default() += 1;
         self.blocks.push(block);
         Ok(())
+    }
+
+    /// Whether `block` competes with the tip for its height and wins: it has
+    /// the same parent and height, and either a lower round (its proposer's
+    /// turn came first) or the same round and a lower hash. Every node
+    /// applies the same rule, so two nodes that took different blocks for
+    /// one height settle on the same one once each has seen both.
+    pub fn prefers_over_tip(&self, block: &Block) -> bool {
+        let n = self.blocks.len();
+        if n < 2 {
+            return false;
+        }
+        let tip = &self.blocks[n - 1];
+        let parent_ts = self.blocks[n - 2].header.timestamp_ms;
+        let h = &block.header;
+        if h.height != tip.header.height || h.parent != tip.header.parent {
+            return false;
+        }
+        let ours = (
+            self.round_at(parent_ts, tip.header.timestamp_ms),
+            tip.hash().0,
+        );
+        let theirs = (self.round_at(parent_ts, h.timestamp_ms), block.hash().0);
+        theirs < ours
+    }
+
+    /// Replace the tip with a competing block that
+    /// [`prefers_over_tip`](Chain::prefers_over_tip) picks. The block goes
+    /// through the same checks as [`import_block`](Chain::import_block)
+    /// against the tip's parent; on failure nothing changes. The old tip's
+    /// transactions go back to the mempool. Returns the replaced block.
+    pub fn replace_tip(&mut self, block: Block) -> Result<Block> {
+        if !self.prefers_over_tip(&block) {
+            return Err(ChainError::NotPreferred);
+        }
+        let Some((ledger, by_proposer)) = self.parent_state.clone() else {
+            return Err(ChainError::NotPreferred);
+        };
+        let saved = (
+            self.ledger.clone(),
+            self.blocks_by_proposer.clone(),
+            self.parent_state.clone(),
+        );
+        let old = self.blocks.pop().expect("tip above genesis");
+        self.ledger = ledger;
+        self.blocks_by_proposer = by_proposer;
+        match self.import_block(block) {
+            Ok(()) => {
+                for tx in &old.txs {
+                    let _ = self.mempool.insert(tx.clone());
+                }
+                Ok(old)
+            }
+            Err(e) => {
+                self.blocks.push(old);
+                (self.ledger, self.blocks_by_proposer, self.parent_state) = saved;
+                Err(e)
+            }
+        }
     }
 
     // --- governance operations, invoked by approved agent actions ---
@@ -376,6 +476,79 @@ mod tests {
         assert_eq!(chain.height(), 1);
     }
 
+    fn timed_net(interval: u64, timeout: u64) -> Net {
+        let mut n = net();
+        let mut cfg = GenesisConfig::new(
+            n.vals.iter().map(|k| k.address()).collect(),
+            vec![(n.alice.address(), 1_000)],
+        );
+        cfg.timestamp_ms = 10_000;
+        cfg.min_block_interval_ms = interval;
+        cfg.proposer_timeout_ms = timeout;
+        n.chain = Chain::new(cfg).unwrap();
+        n
+    }
+
+    #[test]
+    fn turn_moves_on_when_the_proposer_is_silent() {
+        // interval 1 s, timeout 3 s; height 1 belongs to v1
+        let mut n = timed_net(1_000, 3_000);
+        assert_eq!(n.chain.proposer_at(11_000), n.vals[1].address());
+        assert_eq!(n.chain.proposer_at(13_999), n.vals[1].address());
+        // after the timeout the turn moves to v2, then v0
+        assert_eq!(n.chain.proposer_at(14_000), n.vals[2].address());
+        assert_eq!(n.chain.proposer_at(17_000), n.vals[0].address());
+        // v2 may not take round 0
+        let parent = n.chain.tip().hash();
+        let early = Block::new_signed(&n.vals[2], 1, parent, 13_000, vec![]);
+        assert!(matches!(
+            n.chain.import_block(early),
+            Err(ChainError::WrongProposer { .. })
+        ));
+        n.chain.produce_block(&n.vals[2], 14_000).unwrap();
+        // the schedule goes on from the new height: height 2 belongs to v2
+        assert_eq!(n.chain.proposer_at(15_000), n.vals[2].address());
+        // a zero timeout keeps the strict schedule
+        let strict = timed_net(1_000, 0);
+        assert_eq!(strict.chain.proposer_at(99_000), strict.vals[1].address());
+    }
+
+    #[test]
+    fn a_block_from_an_earlier_round_replaces_the_tip() {
+        let mut n = timed_net(1_000, 3_000);
+        let parent = n.chain.tip().hash();
+        n.chain
+            .submit_transaction(Transaction::new_signed(&n.alice, n.bob, 10, 1, 0))
+            .unwrap();
+        // v1 was slow: v2 took round 1 first, with the transfer in it
+        let late = n.chain.produce_block(&n.vals[2], 14_000).unwrap();
+        assert_eq!(late.txs.len(), 1);
+        assert_eq!(n.chain.ledger().account(&n.bob).balance, 10);
+        // v1's round-0 block for the same height arrives afterwards and wins
+        let due = Block::new_signed(&n.vals[1], 1, parent, 11_000, vec![]);
+        assert!(n.chain.prefers_over_tip(&due));
+        let old = n.chain.replace_tip(due.clone()).unwrap();
+        assert_eq!(old.hash(), late.hash());
+        assert_eq!(n.chain.tip().hash(), due.hash());
+        // the transfer is undone and back in the mempool
+        assert_eq!(n.chain.ledger().account(&n.bob).balance, 0);
+        assert_eq!(n.chain.mempool().len(), 1);
+        assert_eq!(
+            n.chain
+                .metrics()
+                .blocks_by_proposer
+                .get(&n.vals[2].address()),
+            None
+        );
+        // the loser can not take the tip back
+        assert!(!n.chain.prefers_over_tip(&late));
+        assert_eq!(n.chain.replace_tip(late), Err(ChainError::NotPreferred));
+        // an invalid competitor changes nothing
+        let bad = Block::new_signed(&n.vals[0], 1, parent, 10_500, vec![]);
+        assert!(n.chain.replace_tip(bad).is_err());
+        assert_eq!(n.chain.tip().hash(), due.hash());
+    }
+
     #[test]
     fn invalid_tx_in_block_leaves_state_untouched() {
         let mut n = net();
@@ -407,7 +580,10 @@ mod tests {
         let json = serde_json::to_string(&base).unwrap();
         assert!(!json.contains("min_block_interval_ms"));
         let back: GenesisConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(hash(back), hash(base));
+        assert_eq!(hash(back), hash(base.clone()));
+        let mut timed = base.clone();
+        timed.proposer_timeout_ms = 3_000;
+        assert_ne!(hash(base.clone()), hash(timed));
     }
 
     #[test]

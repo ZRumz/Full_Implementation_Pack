@@ -9,6 +9,8 @@ RUN cargo build --release --locked -p chain-node
 FROM debian:bookworm-slim
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin agentnet
 COPY --from=build /src/target/release/agentnet-node /usr/local/bin/agentnet-node
+# Mount point for --data-dir; a named volume takes this owner the first time.
+RUN mkdir /data && chown agentnet /data
 USER agentnet
 EXPOSE 7000
 ENTRYPOINT ["agentnet-node"]

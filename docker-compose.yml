@@ -29,18 +29,29 @@ x-node: &node
   networks: [chain]
 
 services:
+  # Each node dials every node above it, so the four form a full mesh and
+  # any one of them can stop without cutting the others off. Blocks are kept
+  # in a volume per node, so a restart resumes from them; `docker compose
+  # down -v` deletes the volumes and starts the chain over.
   node-0:
     <<: *node
-    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v0"]
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v0", "--data-dir", "/data"]
+    volumes: ["node-0-data:/data"]
   node-1:
     <<: *node
-    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v1", "--peer", "node-0:7000"]
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v1", "--data-dir", "/data",
+              "--peer", "node-0:7000"]
+    volumes: ["node-1-data:/data"]
   node-2:
     <<: *node
-    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v2", "--peer", "node-1:7000", "--peer", "node-0:7000"]
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v2", "--data-dir", "/data",
+              "--peer", "node-0:7000", "--peer", "node-1:7000"]
+    volumes: ["node-2-data:/data"]
   follower:
     <<: *node
-    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--peer", "node-2:7000"]
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+              "--peer", "node-0:7000", "--peer", "node-1:7000", "--peer", "node-2:7000"]
+    volumes: ["follower-data:/data"]
 
   console:
     build:
@@ -65,3 +76,9 @@ services:
 
 networks:
   chain: {}
+
+volumes:
+  node-0-data: {}
+  node-1-data: {}
+  node-2-data: {}
+  follower-data: {}

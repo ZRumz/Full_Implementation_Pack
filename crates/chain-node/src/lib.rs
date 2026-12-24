@@ -16,6 +16,7 @@
 
 pub mod node;
 pub mod protocol;
+pub mod store;
 
 pub use node::{Node, NodeConfig};
 pub use protocol::{Message, NodeInfo, PROTOCOL_VERSION};

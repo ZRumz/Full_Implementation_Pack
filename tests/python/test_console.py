@@ -377,3 +377,18 @@ def test_check_command_against_a_closed_port(capsys: pytest.CaptureFixture[str])
     assert main(["--check", "--nodes", f"x=127.0.0.1:{port}"]) == 1
     out = capsys.readouterr().out
     assert "LỖI" in out and "Đọc được 0/1 node." in out
+
+
+def test_skipped_turns_raise_an_incident() -> None:
+    c, nodes = _cluster()
+    c.poll(NOW)
+    nodes["node-2"].up = False
+    c.poll(NOW + 1_000)
+    # node-2's turns (h % 3 == 2) went to node-0 instead
+    for h in (8, 5):
+        c.blocks[h]["proposer"] = VALS[0]
+    c._detect(NOW)
+    s = c.snapshot(NOW)
+    skipped = [i for i in s["incidents"] if i["detector"] == "skipped-turn"]
+    assert len(skipped) == 1 and "node-2" in skipped[0]["title"]
+    assert {v["label"]: v["skipped"] for v in s["validators"]}["node-2"] == 2

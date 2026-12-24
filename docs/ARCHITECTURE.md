@@ -173,11 +173,24 @@ loại peer thuộc chuỗi khác.
 
 ### 3.5 Đồng thuận: proof-of-authority xoay vòng
 
-- Người đề xuất khối ở độ cao `h` là `validators[h % số_validator]`.
+- Người đề xuất khối ở độ cao `h` là `validators[(h + round) % số_validator]`.
+  `round` tính từ timestamp của khối: bằng 0 cho tới
+  `min_block_interval_ms + proposer_timeout_ms` sau khối cha, rồi tăng một
+  sau mỗi `proposer_timeout_ms`. Vì vậy khi validator tới lượt im lặng, validator
+  kế tiếp nhận lượt sau thời hạn chờ. Với `proposer_timeout_ms = 0` (mặc định
+  của thư viện) lịch là xoay vòng nghiêm ngặt.
 - Tập validator không bao giờ rỗng: `ValidatorSet::remove` từ chối xóa thành
   viên cuối cùng, và không cho thêm trùng.
-- Hệ quả quan trọng: nếu validator đến lượt không hoạt động, chuỗi **dừng**.
-  Đây là vấn đề mà `LivenessAgent` được thiết kế để phát hiện (mục 6.3).
+- `agentnet-node` đặt thời hạn chờ là 3 slot (`--proposer-timeout-slots`), nên
+  một validator im lặng chỉ làm chuỗi chậm lại: mỗi lượt của nó tốn khoảng 4
+  giây thay vì 1. Chuỗi vẫn dừng nếu mọi validator có thể nhận lượt đều ngừng.
+  `LivenessAgent` (mục 6.3) vẫn theo dõi trường hợp đó; bảng vận hành báo thêm
+  các lượt bị bỏ.
+- **Chọn nhánh:** có thể có hai khối hợp lệ cho cùng một độ cao, ví dụ khi khối
+  của validator chậm tới sau khi validator kế tiếp đã nhận lượt. Node giữ khối
+  có round thấp hơn, hòa thì giữ hash nhỏ hơn (`Chain::prefers_over_tip`,
+  `Chain::replace_tip`). Chỉ thay được khối đỉnh; nhánh lệch sâu hơn một khối
+  chưa được xử lý.
 
 ### 3.6 Trạng thái và luật giao dịch
 
@@ -214,7 +227,7 @@ cộng `amount`; **phí được trả cho người đề xuất khối**. Tổn
 | 2 | `parent == hash(tip)` | `BadParent` |
 | 3 | `timestamp_ms > timestamp của tip` | `BadTimestamp` |
 | 3b | `timestamp_ms ≥ timestamp của tip + min_block_interval_ms` (thiết lập genesis, mặc định `0`; node đặt bằng `--slot-ms`) | `TooEarly` |
-| 4 | `proposer` đúng lịch xoay vòng | `WrongProposer` |
+| 4 | `proposer` giữ lượt của round của khối (mục 3.5) | `WrongProposer` |
 | 5 | Chữ ký khối hợp lệ | `InvalidSignature` |
 | 6 | Số giao dịch ≤ `max_block_txs` | `BlockTooLarge` |
 | 7 | `tx_root` khớp thân khối | `BadTxRoot` |
@@ -336,6 +349,15 @@ flowchart TD
 
 - Khi nhận `blocks`, node nhập lần lượt các khối có độ cao `tip + 1`, dừng ở
   khối lỗi đầu tiên. Nếu lô đầy (128 khối) và không lỗi, node xin tiếp lô sau.
+- Khối ở cùng độ cao với tip mà thắng luật chọn nhánh sẽ thay tip. Nếu khối đầu
+  tiên lỗi vì khối cha không phải tip của mình, node xin các khối của peer từ
+  độ cao của tip, để so hai tip với nhau.
+- Với `--data-dir`, mỗi khối nhập vào cũng được ghi ra
+  `<dir>/blocks/<độ cao>.json`, và khi khởi động các khối đã lưu được nhập lại
+  qua `import_block`. Thư mục ghi lại hash genesis; node chạy trên thư mục của
+  chuỗi khác sẽ từ chối khởi động. Validator có cấu hình peer chờ tối đa 10
+  slot để nghe một peer chào trước khi sản xuất, nên sau khi khởi động lại nó
+  đồng bộ thay vì tạo khối trên tip cũ.
 - Khối đồng bộ không được gossip lại (chúng đã cũ).
 
 ### 4.7 Sản xuất khối
@@ -366,6 +388,8 @@ Khối mới được đánh dấu đã thấy rồi phát cho mọi peer.
 | `--alloc` | `alice=1000000` | Số dư genesis dạng `NHÃN=SỐ` (lặp lại được). |
 | `--slot-ms` | `1000` | Độ dài slot: khoảng tối thiểu giữa một khối và khối kế tiếp validator này tạo trên nó. |
 | `--fee-floor` | `1` | Phí tối thiểu ban đầu. |
+| `--proposer-timeout-slots` | `3` | Số slot trước khi lượt chuyển sang validator kế tiếp; nằm trong genesis; `0` giữ lịch nghiêm ngặt. |
+| `--data-dir` | — | Lưu khối ở đây để giữ qua khởi động lại. |
 | `--metrics-every` | `10` | Số giây giữa các dòng log trạng thái; `0` để tắt. |
 
 Khóa sinh từ nhãn (`insecure_from_label`) **chỉ dùng cho mạng phát triển**:
@@ -597,9 +621,9 @@ CI (`.github/workflows/ci.yml`), chạy trên mỗi pull request và mỗi lần
 | Hạng mục | Hiện trạng | Bước tiếp theo |
 | --- | --- | --- |
 | Quản trị | Tác tử chỉ tư vấn trên mạng thật. | Ghi hành động đã duyệt thành giao dịch quản trị có chữ ký trong khối, để mọi node áp dụng cùng thay đổi ở cùng độ cao. Đây là điều kiện để tác tử hành động trên mạng thật. |
-| Đồng thuận | Xoay vòng nghiêm ngặt; một validator offline làm dừng chuỗi. | Giao thức BFT (ví dụ kiểu Tendermint/HotStuff) với timeout vòng và tính cuối cùng (finality). |
+| Đồng thuận | Xoay vòng có thời hạn chờ người đề xuất và chọn nhánh một khối; chưa có finality. | Giao thức BFT (ví dụ kiểu Tendermint/HotStuff) có finality, như mục 4 của ARCH-BASELINE-002. |
 | An toàn mạng | TCP thường, không xác thực. | Truyền tải mã hóa và xác thực (ví dụ Noise), điểm uy tín và cấm peer, khám phá peer, phát hiện equivocation. |
-| Lưu trữ | Chỉ trong bộ nhớ. | Lưu khối và trạng thái (ví dụ RocksDB hoặc sled), khởi động lại từ đĩa. |
+| Lưu trữ | Với `--data-dir`: mỗi độ cao một tệp JSON; trạng thái dựng lại bằng cách nhập lại khối. | Kho thật (ví dụ RocksDB hoặc sled) có snapshot trạng thái. |
 | Đánh giá tác tử | Một kịch bản mô phỏng. | Chạy mô phỏng trên nhiều seed và kịch bản lỗi để chấm điểm các tổ hợp tác tử và `Policy`. |
 | Bảng vận hành | Chỉ đọc, không đăng nhập, chỉ mở trên `127.0.0.1`. | SSO và phân quyền trước read API; đường ký ActionToken (ARCH-BASELINE-002 mục 6.2, 6.3) khi có quản trị trên chuỗi. |
 
@@ -630,7 +654,7 @@ flowchart LR
   Nút ký duyệt bị khóa vì đường ActionToken chưa có trong node.
 - **Bộ phát hiện sự cố:** node không trả lời, chuỗi dừng (đỉnh cũ hơn 5 slot và
   ít nhất 10 giây), node chậm hơn 5 khối, hai node khác hash ở cùng độ cao,
-  genesis khác, node không có peer, mempool vượt 70% / 90%. Sự cố tự đóng khi
+  genesis khác, node không có peer, validator bị bỏ lượt, mempool vượt 70% / 90%. Sự cố tự đóng khi
   điều kiện hết; mọi lần mở, đóng và quyết định chính sách vào nhật ký kiểm toán
   kèm `policy_version`.
 - **Khác với bản mẫu mục 17:** node hiện chạy PoA xoay vòng, chưa có DAG,
@@ -642,6 +666,8 @@ flowchart LR
   slashing (không có), tự duyệt rủi ro thấp (luôn tắt), ADR cho read API.
 
 Chạy cụm: `docker compose up --build -d` rồi mở `http://127.0.0.1:8080`. Thử
-một validator ngừng: `docker compose stop node-2`; sau khoảng 10 giây bảng báo
-chuỗi dừng, `LivenessAgent` đề xuất gỡ node-2 và `Policy` chặn vì validator set
-sẽ dưới 3. `docker compose start node-2` cho chuỗi chạy lại và sự cố tự đóng.
+một validator ngừng: `docker compose stop node-2`; bảng báo node-2 không trả lời
+và bị bỏ lượt, trong khi node-0 và node-1 nhận các lượt đó nên chuỗi vẫn chạy.
+`docker compose start node-2` nạp lại khối từ volume của nó, đồng bộ phần còn
+thiếu, và các sự cố tự đóng. Khối được giữ qua `docker compose down`;
+`docker compose down -v` xoá volume và bắt đầu chuỗi mới.

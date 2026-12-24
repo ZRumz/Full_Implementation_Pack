@@ -175,12 +175,24 @@ same limits. The p2p network relies on this to drop peers from another chain.
 
 ### 3.5 Consensus: round-robin proof of authority
 
-- The proposer for the block at height `h` is `validators[h % validator_count]`.
+- The proposer for the block at height `h` is `validators[(h + round) % validator_count]`.
+  `round` comes from the block's timestamp: it is 0 until
+  `min_block_interval_ms + proposer_timeout_ms` after the parent, and goes
+  up by one for each further `proposer_timeout_ms`. So when the scheduled
+  validator is silent, the next one takes its turn after the timeout. With
+  `proposer_timeout_ms = 0` (the library default) the schedule is strict.
 - The validator set is never empty: `ValidatorSet::remove` refuses to remove
   the last member, and duplicates cannot be added.
-- An important consequence: if the validator whose turn it is is down, the
-  chain **halts**. `LivenessAgent` is designed to detect exactly this
-  (section 6.3).
+- `agentnet-node` sets the timeout to 3 slots (`--proposer-timeout-slots`),
+  so one silent validator only slows the chain: each of its turns costs
+  about 4 seconds instead of 1. The chain still halts if every validator
+  that could take the turn is down. `LivenessAgent` (section 6.3) still
+  watches for that; the console also reports skipped turns.
+- **Fork choice:** two valid blocks for one height can exist, for example
+  when a slow proposer's block arrives after the next validator took its
+  turn. A node then keeps the block with the lower round, and on a tie the
+  lower hash (`Chain::prefers_over_tip`, `Chain::replace_tip`). Only the tip
+  can be replaced; a fork deeper than one block is not resolved yet.
 
 ### 3.6 State and transaction rules
 
@@ -218,7 +230,7 @@ Total supply does not change (a test asserts this).
 | 2 | `parent == hash(tip)` | `BadParent` |
 | 3 | `timestamp_ms > tip timestamp` | `BadTimestamp` |
 | 3b | `timestamp_ms ≥ tip timestamp + min_block_interval_ms` (genesis setting, `0` by default; the node sets it to `--slot-ms`) | `TooEarly` |
-| 4 | `proposer` matches the round-robin schedule | `WrongProposer` |
+| 4 | `proposer` holds the turn for the block's round (section 3.5) | `WrongProposer` |
 | 5 | Valid block signature | `InvalidSignature` |
 | 6 | Transaction count ≤ `max_block_txs` | `BlockTooLarge` |
 | 7 | `tx_root` matches the block body | `BadTxRoot` |
@@ -345,6 +357,17 @@ flowchart TD
 - On `blocks`, the node imports in turn each block at height `tip + 1`, and
   stops at the first invalid one. If the batch was full (128 blocks) and had
   no error, the node asks for the next batch.
+- A block at the tip's height that wins the fork choice replaces the tip.
+  If the first block fails because its parent is not our tip, the node asks
+  for the peer's blocks from the tip's height, so the two tips get
+  compared.
+- With `--data-dir`, every imported block is also written to
+  `<dir>/blocks/<height>.json`, and on start the stored blocks are imported
+  again through `import_block`. The directory records its genesis hash; a
+  node started on a directory from another chain refuses to start. A
+  validator that was given peers waits up to 10 slots for one to say hello
+  before producing, so after a restart it syncs instead of building on its
+  stale tip.
 - Synced blocks are not gossiped again (they are old).
 
 ### 4.7 Block production
@@ -376,6 +399,8 @@ The new block is marked as seen, then broadcast to every peer.
 | `--alloc` | `alice=1000000` | Genesis balance as `LABEL=AMOUNT` (repeatable). |
 | `--slot-ms` | `1000` | Slot length: the least time between a block and the next one this validator produces on it. |
 | `--fee-floor` | `1` | Initial fee floor. |
+| `--proposer-timeout-slots` | `3` | Slots before the turn moves to the next validator; part of the genesis; `0` keeps the strict schedule. |
+| `--data-dir` | — | Keep blocks here across restarts. |
 | `--metrics-every` | `10` | Seconds between status log lines; `0` turns them off. |
 
 Keys derived from labels (`insecure_from_label`) are **for development
@@ -612,9 +637,9 @@ CI (`.github/workflows/ci.yml`), run on every pull request and every push to `ma
 | Area | Today | Next step |
 | --- | --- | --- |
 | Governance | Agents are advisory only on a live network. | Record approved actions as signed governance transactions in blocks, so every node applies the same change at the same height. This is what lets agents act on a live network. |
-| Consensus | Strict round-robin; one offline validator halts the chain. | A BFT protocol (for example Tendermint or HotStuff style) with round timeouts and finality. |
+| Consensus | Round-robin with a proposer timeout and a one-block fork choice; no finality. | A BFT protocol (for example Tendermint or HotStuff style) with finality, as in ARCH-BASELINE-002 section 4. |
 | Network security | Plain, unauthenticated TCP. | Encrypted, authenticated transport (for example Noise), peer scoring and banning, peer discovery, equivocation detection. |
-| Storage | In memory only. | Persist blocks and state (for example RocksDB or sled), restart from disk. |
+| Storage | Blocks as one JSON file per height with `--data-dir`; state is rebuilt by replaying them. | A real store (for example RocksDB or sled) with state snapshots. |
 | Agent evaluation | One simulation scenario. | Run the simulation across many seeds and fault scenarios to score combinations of agents and `Policy`. |
 | Operator console | Read-only, no login, published on `127.0.0.1` only. | SSO and roles in front of the read API; the ActionToken signing path (ARCH-BASELINE-002 sections 6.2, 6.3) once governance is on-chain. |
 
@@ -648,7 +673,7 @@ flowchart LR
 - **Incident detectors:** node unreachable, chain stalled (tip older than 5
   slots and at least 10 seconds), a node more than 5 blocks behind, two nodes
   with different hashes at the same height, a different genesis, a node with
-  no peers, mempool above 70% / 90%. Incidents close by themselves when the
+  no peers, a validator whose turns were skipped, mempool above 70% / 90%. Incidents close by themselves when the
   condition clears; every open, close and policy decision goes to the audit
   log with `policy_version`.
 - **Differences from the section 17 mock-up:** the node runs round-robin PoA
@@ -662,7 +687,8 @@ flowchart LR
 
 Run the network with `docker compose up --build -d` and open
 `http://127.0.0.1:8080`. To see a validator fail: `docker compose stop node-2`;
-after about 10 seconds the console reports the stall, `LivenessAgent` proposes
-removing node-2 and `Policy` blocks it because the set would drop below 3.
-`docker compose start node-2` lets the chain run again and the incidents
-close.
+the console reports node-2 unreachable and its skipped turns while node-0
+and node-1 take them, so the chain goes on. `docker compose start node-2`
+reloads its blocks from its volume, syncs the rest, and the incidents close.
+Blocks survive `docker compose down`; `docker compose down -v` deletes the
+volumes and starts a new chain.

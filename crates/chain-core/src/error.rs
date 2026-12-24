@@ -30,6 +30,8 @@ pub enum ChainError {
     BadTimestamp,
     #[error("block at {got} ms comes before the slot opens at {earliest} ms")]
     TooEarly { earliest: u64, got: u64 },
+    #[error("block does not win over the current tip")]
+    NotPreferred,
     #[error("transaction root does not match the block body")]
     BadTxRoot,
     #[error("block proposed by {got}, but height belongs to {expected}")]

@@ -39,10 +39,33 @@ chạy ở thư mục gốc của repo.
    Kết quả đúng có 4 dòng `OK` và dòng `Đọc được 4/4 node.` Mỗi dòng `LỖI` ghi
    lý do; xem mục "Khi có lỗi" bên dưới.
 
-Dừng cả cụm:
+Thử một validator ngừng: chuỗi vẫn chạy, vì sau 3 slot (khoảng 3 giây) lượt
+của node-2 chuyển cho validator kế tiếp. Bảng báo node-2 không trả lời và bị bỏ
+lượt.
+
+```bash
+docker compose stop node-2
+```
+
+Bật lại: node-2 nạp các block đã lưu trong volume của nó, rồi đồng bộ phần còn
+thiếu từ các node khác.
+
+```bash
+docker compose start node-2
+```
+
+Dừng cả cụm. Block vẫn nằm trong volume, lần `up` sau chạy tiếp từ đó:
 
 ```bash
 docker compose down
+```
+
+Xoá hết dữ liệu và bắt đầu chuỗi mới. Cần làm khi đổi `--validators`,
+`--alloc`, `--slot-ms` hoặc `--proposer-timeout-slots`, vì các giá trị này tạo
+nên genesis; node báo lỗi có `down -v` nếu dữ liệu cũ thuộc genesis khác:
+
+```bash
+docker compose down -v
 ```
 
 ## Đổi cấu hình
@@ -81,6 +104,7 @@ node khác.
 | không phân giải được tên máy | Container node đã dừng hoặc tên sai. Xem `docker compose ps`; với node chạy ngoài compose, dùng `host.docker.internal`. |
 | bị từ chối kết nối | Node chưa chạy, sai cổng, chưa publish cổng, hoặc node nghe trên `127.0.0.1`. Xem `docker compose logs node-0`. |
 | quá thời gian chờ | Không có đường mạng tới node, thường do VPN hoặc tường lửa. |
+| Node không khởi động, log có `docker compose down -v` | Dữ liệu trong volume thuộc genesis cũ. Chạy `docker compose down -v` rồi `docker compose up -d`. |
 | node trả lời không đúng giao thức | Cổng đó không phải node agentnet, hoặc image cũ. Chạy `docker compose build`. |
 
 Trang không mở được: `docker compose ps` phải cho thấy `console` ở trạng thái

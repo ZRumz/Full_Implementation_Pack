@@ -167,7 +167,7 @@ table{font-size:14px}dl.kv{grid-template-columns:minmax(0,1fr)}}
 
 <section id="v-consensus" aria-labelledby="t-cs" hidden>
   <div class="head"><h1 id="t-cs">Đồng thuận</h1>
-    <p>Node trong repo chạy proof-of-authority xoay vòng: mỗi chiều cao có đúng một validator được đề xuất block, theo thứ tự trong validator set.</p></div>
+    <p>Node trong repo chạy proof-of-authority xoay vòng: mỗi chiều cao có một validator tới lượt theo thứ tự. Nếu validator đó im lặng quá hạn (mặc định 3 slot), lượt chuyển sang validator kế tiếp, nên một validator vắng mặt không làm dừng chuỗi.</p></div>
   <div class="notice">DAG Narwhal/Bullshark và checkpoint PBFT (ARCH-BASELINE-002 mục 4) chưa có trong code, nên bảng không vẽ DAG hay pha PBFT. Block ở đây đã được node thực thi (COMMITTED cục bộ). Chưa có mức FINAL, nên không block nào được ghi là hoàn tất.</div>
   <div class="card" style="margin-bottom:16px"><div class="ch"><h2>Lịch slot theo block</h2><span class="mute" id="csNote"></span></div>
     <svg class="lanes" id="lanes" role="img" aria-label="Các block gần nhất theo validator đề xuất"></svg>
@@ -282,7 +282,7 @@ function vOverview(){
   const n=N(),pend=D.proposals.filter(p=>p.state==='awaiting-approval'),open=D.incidents.filter(i=>i.status!=='resolved');
   const stall=open.find(i=>i.detector==='chain-stall');
   $('t-ov').textContent=!n.reference?'Không đọc được node nào':stall?'Chuỗi đang dừng':pend.length?`Mạng đang chạy, ${pend.length} đề xuất AI chờ người duyệt`:'Mạng đang chạy, không có việc chờ';
-  $('ovSub').textContent=n.reference?`Đọc ${n.nodes_reachable} trên ${n.nodes_total} node, tham chiếu theo ${n.reference}. Đồng thuận hiện tại là PoA xoay vòng với ${n.validators.length} validator; một validator vắng mặt làm dừng chuỗi khi tới lượt nó.`:'Bảng đang thử đọc: '+D.nodes.map(x=>x.name+' ('+x.endpoint+'): '+(x.error||'chưa có kết quả')).join('; ')+'. Xem docs/DOCKER_DESKTOP.md.';
+  $('ovSub').textContent=n.reference?`Đọc ${n.nodes_reachable} trên ${n.nodes_total} node, tham chiếu theo ${n.reference}. Đồng thuận hiện tại là PoA xoay vòng với ${n.validators.length} validator; validator vắng mặt bị bỏ lượt sau thời hạn chờ, chuỗi vẫn chạy.`:'Bảng đang thử đọc: '+D.nodes.map(x=>x.name+' ('+x.endpoint+'): '+(x.error||'chưa có kết quả')).join('; ')+'. Xem docs/DOCKER_DESKTOP.md.';
   const slow=n.tip_age_ms!=null&&n.slot_ms&&n.tip_age_ms>Math.max(5*n.slot_ms,10000);
   const mp=n.mempool_capacity?n.mempool_size/n.mempool_capacity:0;
   $('ovRo').innerHTML=[
@@ -392,7 +392,7 @@ async function openBlock(h){
 function vValidators(){
   const n=N();
   $('vaSub').textContent=`${D.validators.length} validator trong lịch slot, theo thứ tự đề xuất. Tới lượt: ${n.next_proposer_label||short(n.next_proposer)}. Danh sách đọc từ ${n.reference||'–'}; chưa có stake, uy tín hay epoch trong node này.`;
-  const ST={ok:['ok','Đang tạo block'],offline:['c','Node không trả lời'],'missing-slot':['c','Lỡ slot, chuỗi đang chờ'],'no-node':['w','Không node nào console đọc giữ khóa này']};
+  const ST={ok:['ok','Đang tạo block'],offline:['c','Node không trả lời'],'missing-slot':['c','Lỡ slot, chuỗi đang chờ'],skipping:['w','Bỏ lượt gần đây'],'no-node':['w','Không node nào console đọc giữ khóa này']};
   $('vaT').innerHTML=D.validators.map(v=>{const s=ST[v.status]||['',v.status];return`<tr><td class="num">${v.slot}${v.is_next?' <span class="tag k">tới lượt</span>':''}</td><td><code>${esc(short(v.address))}</code></td><td>${esc(v.label||'–')}</td><td><span class="tag ${s[0]}">${s[1]}</span></td><td class="num">${fmt(v.blocks)}</td><td><span class="mini"><i style="width:${Math.round(v.share*100)}%"></i></span> ${Math.round(v.share*100)}%</td><td>${v.last_height!=null?'#'+fmt(v.last_height)+' · '+ago(v.last_ms,D.now_ms):'–'}</td></tr>`}).join('')||'<tr><td colspan="7" class="empty">Chưa đọc được validator set.</td></tr>';
 }
 function vInfra(){

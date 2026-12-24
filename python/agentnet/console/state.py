@@ -471,6 +471,16 @@ class Collector:
                         1,
                         f"Hai node có block khác nhau ở cùng chiều cao #{m.height}",
                     )
+            window = 2 * len(m.validators)
+            for addr, count in self.skipped_turns(m, window).items():
+                if count:
+                    who = labels.get(addr, addr[:12])
+                    active[f"skipped:{addr}"] = (
+                        "skipped-turn",
+                        2,
+                        f"{who} bỏ lượt {count} lần trong {window} block gần nhất; "
+                        "validator kế tiếp đã tạo block thay",
+                    )
             if len(self.nodes) > 1:
                 for n in live:
                     if n.info is not None and not n.info.peers:
@@ -622,6 +632,21 @@ class Collector:
             "is_reference": n.target.name == self.reference,
         }
 
+    def skipped_turns(self, m: ChainMetrics, window: int) -> dict[str, int]:
+        """How often each validator's scheduled turn went to the next
+        validator, over the last ``window`` blocks. The scheduled proposer
+        of height ``h`` is ``validators[h % len]``; a block from anyone else
+        means the turn moved on because that validator was silent."""
+        vals = m.validators
+        out = dict.fromkeys(vals, 0)
+        if not vals:
+            return out
+        for h in sorted(self.blocks)[-window:]:
+            scheduled = vals[h % len(vals)]
+            if h > 0 and self.blocks[h]["proposer"] != scheduled:
+                out[scheduled] += 1
+        return out
+
     def _validators(
         self, t: int, m: ChainMetrics | None, labels: dict[str, str]
     ) -> list[dict[str, Any]]:
@@ -635,6 +660,7 @@ class Collector:
         total = sum(m.blocks_by_proposer.values()) or 1
         stalled = self.nodes[self.reference].info if self.reference else None
         stall_ms = max(self.config.stall_slots * (stalled.slot_ms if stalled else 1000), 10_000)
+        skipped = self.skipped_turns(m, 2 * len(m.validators))
         out = []
         for i, addr in enumerate(m.validators):
             node = holder.get(addr)
@@ -644,6 +670,8 @@ class Collector:
                 status = "offline"
             elif addr == m.next_proposer and t - m.tip_timestamp_ms > stall_ms:
                 status = "missing-slot"
+            elif skipped.get(addr):
+                status = "skipping"
             else:
                 status = "ok"
             lb = last.get(addr)
@@ -658,6 +686,7 @@ class Collector:
                     "last_height": lb["height"] if lb else None,
                     "last_ms": lb["timestamp_ms"] if lb else None,
                     "status": status,
+                    "skipped": skipped.get(addr, 0),
                 }
             )
         return out

@@ -235,3 +235,138 @@ async fn a_block_sooner_than_the_genesis_interval_is_refused() {
         .unwrap();
     wait_for("on-time block", || a.height() == 1).await;
 }
+
+fn timed_genesis(alice: &Keypair) -> GenesisConfig {
+    let mut g = genesis(alice);
+    g.timestamp_ms = 1_000;
+    g.min_block_interval_ms = SLOT.as_millis() as u64;
+    g.proposer_timeout_ms = 3 * SLOT.as_millis() as u64;
+    g
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chain_keeps_going_when_a_validator_stops() {
+    let alice = Keypair::insecure_from_label("alice");
+    let g = timed_genesis(&alice);
+    let a = start(&g, Some("v0"), vec![]).await;
+    let b = start(&g, Some("v1"), vec![a.local_addr()]).await;
+    let c = start(&g, Some("v2"), vec![a.local_addr(), b.local_addr()]).await;
+    wait_for("height 3", || [&a, &b, &c].iter().all(|n| n.height() >= 3)).await;
+
+    // v2 goes away for good; with a strict schedule the chain would halt
+    // at v2's next turn
+    drop(c);
+    let from = a.height();
+    wait_for("six more blocks", || {
+        a.height() >= from + 6 && b.height() >= from + 6
+    })
+    .await;
+    let v2 = Keypair::insecure_from_label("v2").address();
+    let after: Vec<_> = (from + 1..=from + 6)
+        .map(|h| a.with_chain(|ch| ch.block(h).unwrap().header.proposer))
+        .collect();
+    assert!(!after.contains(&v2), "v2 produced while stopped");
+    for h in from + 1..=from + 6 {
+        assert_eq!(
+            a.with_chain(|ch| ch.block(h).unwrap().hash()),
+            b.with_chain(|ch| ch.block(h).unwrap().hash()),
+            "fork at height {h}"
+        );
+    }
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "agentnet-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_node_keeps_its_blocks() {
+    let alice = Keypair::insecure_from_label("alice");
+    let v0 = Keypair::insecure_from_label("v0");
+    let mut g = GenesisConfig::new(vec![v0.address()], vec![(alice.address(), 1_000)]);
+    g.min_block_interval_ms = SLOT.as_millis() as u64;
+    let dir = temp_dir("restart");
+
+    let mut cfg = NodeConfig::new(any_port(), g.clone());
+    cfg.validator = Some(v0);
+    cfg.slot = SLOT;
+    cfg.data_dir = Some(dir.clone());
+    let node = Node::start(cfg).await.unwrap();
+    wait_for("height 5", || node.height() >= 5).await;
+    drop(node);
+    sleep(Duration::from_millis(100)).await;
+
+    // starts again without a key: whatever it has came from disk
+    let mut cfg = NodeConfig::new(any_port(), g.clone());
+    cfg.data_dir = Some(dir.clone());
+    let again = Node::start(cfg).await.unwrap();
+    assert!(
+        again.height() >= 5,
+        "height after restart: {}",
+        again.height()
+    );
+    drop(again);
+
+    // a directory from another chain is refused with a clear message
+    let mut other = g.clone();
+    other.allocations.push((bob(), 1));
+    let mut cfg = NodeConfig::new(any_port(), other);
+    cfg.data_dir = Some(dir.clone());
+    let err = Node::start(cfg).await.err().expect("other genesis refused");
+    assert!(err.to_string().contains("down -v"), "{err}");
+
+    // a damaged file stops the load there; earlier blocks are kept
+    std::fs::write(dir.join("blocks").join("3.json"), b"not json").unwrap();
+    let mut cfg = NodeConfig::new(any_port(), g);
+    cfg.data_dir = Some(dir.clone());
+    let damaged = Node::start(cfg).await.unwrap();
+    assert_eq!(damaged.height(), 2);
+    assert!(!dir.join("blocks").join("4.json").exists());
+    drop(damaged);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_validator_restarted_from_disk_catches_up() {
+    let alice = Keypair::insecure_from_label("alice");
+    let g = timed_genesis(&alice);
+    let dir = temp_dir("rejoin");
+    let node_with_dir = |key: &str, peers: Vec<SocketAddr>| {
+        let mut cfg = NodeConfig::new(any_port(), g.clone());
+        cfg.peers = peers;
+        cfg.validator = Some(Keypair::insecure_from_label(key));
+        cfg.slot = SLOT;
+        cfg.data_dir = Some(dir.clone());
+        Node::start(cfg)
+    };
+    let a = start(&g, Some("v0"), vec![]).await;
+    let b = start(&g, Some("v1"), vec![a.local_addr()]).await;
+    let c = node_with_dir("v2", vec![a.local_addr(), b.local_addr()])
+        .await
+        .unwrap();
+    wait_for("height 4", || c.height() >= 4).await;
+    drop(c);
+
+    // the others go on without v2, then v2 comes back from its directory
+    let target = a.height() + 8;
+    wait_for("progress without v2", || a.height() >= target).await;
+    let c = node_with_dir("v2", vec![a.local_addr(), b.local_addr()])
+        .await
+        .unwrap();
+    assert!(c.height() >= 4, "nothing was loaded from disk");
+    wait_for("v2 caught up", || c.height() >= target).await;
+    assert_eq!(
+        c.with_chain(|ch| ch.block(target).unwrap().hash()),
+        a.with_chain(|ch| ch.block(target).unwrap().hash())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

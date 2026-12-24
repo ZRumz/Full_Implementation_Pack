@@ -86,6 +86,7 @@ impl PyChain {
             mempool_size,
             fee_floor,
             min_block_interval_ms: 0,
+            proposer_timeout_ms: 0,
         };
         core::Chain::new(cfg).map(PyChain).map_err(err)
     }
