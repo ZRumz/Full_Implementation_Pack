@@ -85,6 +85,7 @@ impl PyChain {
             max_block_txs,
             mempool_size,
             fee_floor,
+            min_block_interval_ms: 0,
         };
         core::Chain::new(cfg).map(PyChain).map_err(err)
     }

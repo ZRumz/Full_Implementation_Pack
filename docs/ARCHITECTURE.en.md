@@ -217,6 +217,7 @@ Total supply does not change (a test asserts this).
 | 1 | `height == tip + 1` | `BadHeight` |
 | 2 | `parent == hash(tip)` | `BadParent` |
 | 3 | `timestamp_ms > tip timestamp` | `BadTimestamp` |
+| 3b | `timestamp_ms ≥ tip timestamp + min_block_interval_ms` (genesis setting, `0` by default; the node sets it to `--slot-ms`) | `TooEarly` |
 | 4 | `proposer` matches the round-robin schedule | `WrongProposer` |
 | 5 | Valid block signature | `InvalidSignature` |
 | 6 | Transaction count ≤ `max_block_txs` | `BlockTooLarge` |
@@ -356,8 +357,10 @@ Four times per `slot` (1 second by default) a validator checks:
    itself).
 3. Whether at least one `slot` has passed since the tip's timestamp. This
    keeps blocks a slot apart even when validators' timers run out of phase,
-   for example right after a stall. Only honest validators follow this;
-   `import_block` does not check it.
+   for example right after a stall. The node puts the slot in the genesis
+   (`min_block_interval_ms`), so every node also refuses a block from a
+   peer that comes less than a slot after its parent (`TooEarly`), and nodes
+   started with different `--slot-ms` do not peer.
 4. Timestamp = `max(now, tip timestamp + 1)`.
 
 The new block is marked as seen, then broadcast to every peer.
@@ -565,6 +568,7 @@ see [section 11](#11-current-limits-and-roadmap) on on-chain governance.
 | | `mempool_size` | 10,000 |
 | | `fee_floor` | 1 |
 | | `timestamp_ms` | 0 |
+| | `min_block_interval_ms` | 0 (`agentnet-node`: `--slot-ms`) |
 | `NodeConfig` | `slot` | 1,000 ms |
 | | `max_peers` | 32 |
 | Protocol | `MAX_FRAME_BYTES` | 4 MiB |

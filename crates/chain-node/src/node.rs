@@ -512,7 +512,8 @@ impl Shared {
                     continue;
                 }
                 let now = now_ms();
-                if now < chain.tip().header.timestamp_ms.saturating_add(slot_ms) {
+                let wait_ms = slot_ms.max(chain.min_block_interval_ms());
+                if now < chain.tip().header.timestamp_ms.saturating_add(wait_ms) {
                     continue;
                 }
                 let ts = now.max(chain.tip().header.timestamp_ms + 1);

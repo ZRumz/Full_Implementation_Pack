@@ -18,6 +18,16 @@ pub struct GenesisConfig {
     pub max_block_txs: usize,
     pub mempool_size: usize,
     pub fee_floor: u64,
+    /// Least time, in milliseconds, between a block's timestamp and its
+    /// parent's. `0` keeps only the rule that time moves forward. Left out
+    /// of the genesis commitment when `0`, so existing genesis hashes stay
+    /// the same.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_block_interval_ms: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl GenesisConfig {
@@ -29,6 +39,7 @@ impl GenesisConfig {
             max_block_txs: 500,
             mempool_size: 10_000,
             fee_floor: 1,
+            min_block_interval_ms: 0,
         }
     }
 
@@ -71,6 +82,7 @@ pub struct Chain {
     validators: ValidatorSet,
     mempool: Mempool,
     max_block_txs: usize,
+    min_block_interval_ms: u64,
     blocks_by_proposer: BTreeMap<Address, u64>,
 }
 
@@ -101,12 +113,18 @@ impl Chain {
             validators,
             mempool: Mempool::new(cfg.mempool_size, cfg.fee_floor),
             max_block_txs: cfg.max_block_txs,
+            min_block_interval_ms: cfg.min_block_interval_ms,
             blocks_by_proposer: BTreeMap::new(),
         })
     }
 
     pub fn height(&self) -> u64 {
         self.tip().header.height
+    }
+
+    /// Least time between a block and its parent, from the genesis.
+    pub fn min_block_interval_ms(&self) -> u64 {
+        self.min_block_interval_ms
     }
 
     pub fn tip(&self) -> &Block {
@@ -174,6 +192,16 @@ impl Chain {
         }
         if h.timestamp_ms <= tip.header.timestamp_ms {
             return Err(ChainError::BadTimestamp);
+        }
+        let earliest = tip
+            .header
+            .timestamp_ms
+            .saturating_add(self.min_block_interval_ms);
+        if h.timestamp_ms < earliest {
+            return Err(ChainError::TooEarly {
+                earliest,
+                got: h.timestamp_ms,
+            });
         }
         let expected = self.validators.proposer_for(h.height);
         if h.proposer != expected {
@@ -325,6 +353,30 @@ mod tests {
     }
 
     #[test]
+    fn blocks_closer_than_the_genesis_interval_are_refused() {
+        let vals: Vec<Keypair> = ["v0", "v1"]
+            .iter()
+            .map(|l| Keypair::insecure_from_label(l))
+            .collect();
+        let mut cfg = GenesisConfig::new(vals.iter().map(|k| k.address()).collect(), vec![]);
+        cfg.timestamp_ms = 10_000;
+        cfg.min_block_interval_ms = 1_000;
+        let mut chain = Chain::new(cfg).unwrap();
+        let parent = chain.tip().hash();
+        let early = Block::new_signed(&vals[1], 1, parent, 10_999, vec![]);
+        assert_eq!(
+            chain.import_block(early),
+            Err(ChainError::TooEarly {
+                earliest: 11_000,
+                got: 10_999
+            })
+        );
+        assert!(chain.produce_block(&vals[1], 10_500).is_err());
+        chain.produce_block(&vals[1], 11_000).unwrap();
+        assert_eq!(chain.height(), 1);
+    }
+
+    #[test]
     fn invalid_tx_in_block_leaves_state_untouched() {
         let mut n = net();
         let ok = Transaction::new_signed(&n.alice, n.bob, 10, 1, 0);
@@ -347,7 +399,15 @@ mod tests {
         assert_ne!(hash(base.clone()), hash(changed));
         let mut bigger_blocks = base.clone();
         bigger_blocks.max_block_txs += 1;
-        assert_ne!(hash(base), hash(bigger_blocks));
+        assert_ne!(hash(base.clone()), hash(bigger_blocks));
+        let mut spaced = base.clone();
+        spaced.min_block_interval_ms = 1_000;
+        assert_ne!(hash(base.clone()), hash(spaced));
+        // a zero interval is left out, so older genesis hashes stay the same
+        let json = serde_json::to_string(&base).unwrap();
+        assert!(!json.contains("min_block_interval_ms"));
+        let back: GenesisConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(hash(back), hash(base));
     }
 
     #[test]

@@ -213,6 +213,7 @@ cộng `amount`; **phí được trả cho người đề xuất khối**. Tổn
 | 1 | `height == tip + 1` | `BadHeight` |
 | 2 | `parent == hash(tip)` | `BadParent` |
 | 3 | `timestamp_ms > timestamp của tip` | `BadTimestamp` |
+| 3b | `timestamp_ms ≥ timestamp của tip + min_block_interval_ms` (thiết lập genesis, mặc định `0`; node đặt bằng `--slot-ms`) | `TooEarly` |
 | 4 | `proposer` đúng lịch xoay vòng | `WrongProposer` |
 | 5 | Chữ ký khối hợp lệ | `InvalidSignature` |
 | 6 | Số giao dịch ≤ `max_block_txs` | `BlockTooLarge` |
@@ -346,8 +347,10 @@ Bốn lần mỗi `slot` (mặc định 1 giây) validator kiểm tra:
    đồng bộ, **không** sản xuất khối trên tip cũ (tránh tự rẽ nhánh).
 3. Đã qua ít nhất một `slot` kể từ timestamp của tip chưa. Nhờ vậy các khối
    cách nhau ít nhất một slot kể cả khi bộ đếm giờ của các validator lệch pha,
-   ví dụ ngay sau khi chuỗi dừng. Chỉ validator trung thực tuân theo điều này;
-   `import_block` không kiểm tra.
+   ví dụ ngay sau khi chuỗi dừng. Node đưa slot vào genesis
+   (`min_block_interval_ms`), nên mọi node cũng từ chối khối từ peer tới sớm
+   hơn một slot sau khối cha (`TooEarly`), và node chạy với `--slot-ms` khác
+   nhau không kết nối với nhau.
 4. Timestamp = `max(now, timestamp_tip + 1)`.
 
 Khối mới được đánh dấu đã thấy rồi phát cho mọi peer.
@@ -550,6 +553,7 @@ Trên mạng thật (chế độ tư vấn), bước cuối chỉ được ghi v
 | | `mempool_size` | 10 000 |
 | | `fee_floor` | 1 |
 | | `timestamp_ms` | 0 |
+| | `min_block_interval_ms` | 0 (`agentnet-node`: `--slot-ms`) |
 | `NodeConfig` | `slot` | 1 000 ms |
 | | `max_peers` | 32 |
 | Giao thức | `MAX_FRAME_BYTES` | 4 MiB |

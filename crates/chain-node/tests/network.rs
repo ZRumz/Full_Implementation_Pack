@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use chain_core::{Address, GenesisConfig, Keypair, Transaction};
+use chain_core::{Address, Block, GenesisConfig, Keypair, Transaction};
 use chain_node::protocol::{read_message, write_message, Message};
 use chain_node::{Node, NodeConfig};
 use tokio::net::TcpStream;
@@ -190,4 +190,48 @@ async fn peers_given_by_host_name_connect() {
         a.peer_count() == 1 && b.peer_count() == 1
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_sooner_than_the_genesis_interval_is_refused() {
+    let alice = Keypair::insecure_from_label("alice");
+    let mut g = genesis(&alice);
+    g.timestamp_ms = 1_000;
+    g.min_block_interval_ms = 500;
+    // a following node only, so no block arrives but ours
+    let a = start(&g, None, vec![]).await;
+
+    let mut s = TcpStream::connect(a.local_addr()).await.unwrap();
+    let (genesis, version) = match read_message(&mut s).await.unwrap() {
+        Message::Hello {
+            genesis, version, ..
+        } => (genesis, version),
+        other => panic!("expected hello, got {other:?}"),
+    };
+    write_message(
+        &mut s,
+        &Message::Hello {
+            version,
+            genesis,
+            height: 0,
+        },
+    )
+    .await
+    .unwrap();
+    wait_for("peer", || a.peer_count() == 1).await;
+
+    // height 1 belongs to v1
+    let v1 = Keypair::insecure_from_label("v1");
+    let early = Block::new_signed(&v1, 1, genesis, 1_499, vec![]);
+    write_message(&mut s, &Message::Block { block: early })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.height(), 0, "an early block was imported");
+
+    let on_time = Block::new_signed(&v1, 1, genesis, 1_500, vec![]);
+    write_message(&mut s, &Message::Block { block: on_time })
+        .await
+        .unwrap();
+    wait_for("on-time block", || a.height() == 1).await;
 }

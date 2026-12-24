@@ -32,8 +32,9 @@ struct Args {
     /// Genesis balance as LABEL=AMOUNT; repeat for several.
     #[arg(long = "alloc", default_values_t = ["alice=1000000".to_string()])]
     allocs: Vec<String>,
-    /// Slot length: a validator produces a block only once this long has
-    /// passed since the timestamp of the block it builds on.
+    /// Slot length. It is part of the genesis: a validator produces a block
+    /// only once this long has passed since its parent, and every node
+    /// refuses a block that comes sooner. Must be the same on every node.
     #[arg(long, default_value_t = 1_000)]
     slot_ms: u64,
     #[arg(long, default_value_t = 1)]
@@ -73,6 +74,10 @@ async fn main() -> anyhow::Result<()> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut genesis = GenesisConfig::new(validators, allocations);
     genesis.fee_floor = args.fee_floor;
+    // The slot is part of the genesis: every node refuses a block that comes
+    // less than a slot after its parent, and nodes started with different
+    // slots do not peer.
+    genesis.min_block_interval_ms = args.slot_ms;
 
     let mut cfg = NodeConfig::new(args.listen, genesis);
     cfg.peer_hosts = args.peers;
