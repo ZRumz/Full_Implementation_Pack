@@ -199,7 +199,9 @@ Run the console without Docker against local nodes:
 python -m agentnet.console --node node-0=127.0.0.1:7000 --node node-1=127.0.0.1:7001 --node node-2=127.0.0.1:7002
 ```
 
-See [section 12 of the architecture document](docs/ARCHITECTURE.en.md#12-operator-console-and-the-docker-network)
+To connect the console to nodes in Docker Desktop on your own machine
+(publishing node ports, `host.docker.internal`, another console port), see
+[docs/DOCKER_DESKTOP.md](docs/DOCKER_DESKTOP.md) (Vietnamese). See [section 12 of the architecture document](docs/ARCHITECTURE.en.md#12-operator-console-and-the-docker-network)
 for what the console reads and what it leaves out.
 
 ## Scope and next steps

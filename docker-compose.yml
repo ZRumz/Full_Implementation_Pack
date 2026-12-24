@@ -4,8 +4,17 @@
 #   docker compose up --build -d
 #   open http://127.0.0.1:8080
 #
-# The nodes talk on a private network and publish no ports. The console is
-# published on 127.0.0.1 only: it has no login yet (see docs).
+# Works the same on Docker Desktop (Mac, Windows) and on Linux. The nodes
+# talk on a private network and publish no ports; add
+# -f docker-compose.ports.yml to reach them from the host as well. The
+# console is published on 127.0.0.1 only: it has no login yet. See
+# docs/DOCKER_DESKTOP.md for running the console against nodes started
+# elsewhere.
+#
+# Settings read from the environment or a .env file next to this file:
+#   CONSOLE_PORT   host port for the console (default 8080)
+#   CONSOLE_NODES  nodes the console reads, NAME=HOST:PORT,... (default: the
+#                  four services below)
 #
 # Every node must get the same --validators and --alloc, since they make up
 # the genesis. Validator keys come from labels (v0, v1, v2), which is only
@@ -42,13 +51,17 @@ services:
     image: agentnet-console:dev
     restart: unless-stopped
     environment:
-      CONSOLE_NODES: node-0=node-0:7000,node-1=node-1:7000,node-2=node-2:7000,follower=follower:7000
+      CONSOLE_NODES: ${CONSOLE_NODES:-node-0=node-0:7000,node-1=node-1:7000,node-2=node-2:7000,follower=follower:7000}
       CONSOLE_POLL_MS: "2000"
       # Shown on the console only; the number of approver signatures is
       # still an open decision (ARCH-BASELINE-002, 17.3).
       CONSOLE_APPROVALS: 2-of-3
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${CONSOLE_PORT:-8080}:8080"
+    # Docker Desktop provides host.docker.internal by itself; this line gives
+    # Linux the same name, for nodes that run on the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks: [chain]
     depends_on: [node-0, node-1, node-2, follower]
 

@@ -11,6 +11,7 @@ holds no keys.
 from __future__ import annotations
 
 import hashlib
+import socket
 import threading
 import time
 from collections import deque
@@ -23,7 +24,7 @@ from agentnet.agents import FeeAgent, LivenessAgent
 from agentnet.agents.base import Agent
 from agentnet.coordinator import AuditEntry, Coordinator
 from agentnet.metrics import ChainMetrics
-from agentnet.net import NodeClient, NodeInfo, block_hash
+from agentnet.net import NodeClient, NodeInfo, ProtocolError, block_hash
 from agentnet.policy import Policy
 
 #: Blocks kept for the overview, the validator view and the block timeline.
@@ -147,6 +148,24 @@ class _SnapshotAdapter:
         )
 
 
+def describe_error(e: BaseException) -> str:
+    """A short reason a node could not be read, with a hint for the usual
+    Docker mistakes (wrong host name, port not published, node bound to
+    127.0.0.1 inside its container)."""
+    if isinstance(e, socket.gaierror):
+        return (
+            "không phân giải được tên máy: container đã dừng, sai tên service, "
+            "hoặc cần dùng host.docker.internal"
+        )
+    if isinstance(e, ConnectionRefusedError):
+        return "bị từ chối kết nối: node chưa chạy, sai cổng, hoặc node chỉ nghe trên 127.0.0.1"
+    if isinstance(e, TimeoutError | socket.timeout):
+        return "quá thời gian chờ: không có đường mạng tới node"
+    if isinstance(e, ProtocolError):
+        return f"node trả lời không đúng giao thức: {e}"
+    return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+
+
 def _action_fields(action: Action) -> tuple[str, str]:
     if isinstance(action, SetFeeFloor):
         return "set_fee_floor", str(action.floor)
@@ -247,7 +266,7 @@ class Collector:
             status.info = client.node_info()
             status.reachable = True
         except Exception as e:  # any failure means the node cannot be read now
-            status.error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            status.error = describe_error(e)
         return status
 
     def _choose_reference(self) -> None:

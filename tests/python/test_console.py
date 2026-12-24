@@ -23,6 +23,7 @@ from agentnet.console.state import (
     Collector,
     ConsoleConfig,
     NodeTarget,
+    describe_error,
     summarize_block,
     tx_id,
 )
@@ -325,3 +326,13 @@ def test_live_node_read_requests() -> None:
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def test_unreadable_node_gets_a_docker_hint() -> None:
+    c, nodes = _cluster()
+    nodes["node-1"].up = False
+    c.poll(NOW)
+    (n1,) = [n for n in c.snapshot(NOW)["nodes"] if n["name"] == "node-1"]
+    assert not n1["reachable"] and "127.0.0.1" in n1["error"]
+    err = socket.gaierror(-2, "Name or service not known")
+    assert "host.docker.internal" in describe_error(err)

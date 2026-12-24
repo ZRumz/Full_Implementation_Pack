@@ -7,14 +7,17 @@ and the chain has moved past a few blocks.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import urllib.request
 
-URL = "http://127.0.0.1:8080/api/v1/state"
+URL = f"http://127.0.0.1:{os.environ.get('CONSOLE_PORT', '8080')}/api/v1/state"
 
 
-def main(nodes: int = 4, height: int = 5, timeout_s: float = 120) -> int:
+def main(
+    nodes: int = int(os.environ.get("SMOKE_NODES", "4")), height: int = 5, timeout_s: float = 120
+) -> int:
     deadline = time.monotonic() + timeout_s
     last = "no answer yet"
     while time.monotonic() < deadline:
