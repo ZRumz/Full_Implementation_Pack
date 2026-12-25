@@ -600,7 +600,12 @@ class Collector:
                 "validators": self._validators(t, m, labels),
                 "agents": self._agents(),
                 "history": list(self.history),
-                "recent_blocks": self._recent(labels, 60),
+                "recent_blocks": self._recent(
+                    labels,
+                    60,
+                    list(m.validators) if m else None,
+                    info.slot_ms if info else None,
+                ),
                 "proposals": [self._proposal(p, t, labels) for p in self._sorted_proposals()],
                 "incidents": [self._incident(i) for i in reversed(self.incidents)],
                 "audit": list(self.audit)[:100],
@@ -702,6 +707,9 @@ class Collector:
                     "address": addr,
                     "label": labels.get(addr),
                     "slot": i,
+                    "node": node.target.name if node else None,
+                    "endpoint": node.target.endpoint if node else None,
+                    "node_reachable": bool(node and node.reachable),
                     "blocks": m.blocks_by_proposer.get(addr, 0),
                     "share": round(m.blocks_by_proposer.get(addr, 0) / total, 4),
                     "is_next": addr == owner,
@@ -713,14 +721,34 @@ class Collector:
             )
         return out
 
-    def _recent(self, labels: dict[str, str], n: int) -> list[dict[str, Any]]:
+    def _recent(
+        self,
+        labels: dict[str, str],
+        n: int,
+        validators: list[str] | None = None,
+        slot_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Recent blocks with their place in the schedule.
+
+        The round-0 proposer of height ``h`` is ``validators[h % len]``
+        (chain-core/src/consensus.rs). A block by anyone else was produced
+        after a timeout, so ``on_schedule`` is False for it.
+        """
         hs = sorted(self.blocks)[-n:]
         out = []
         for h in reversed(hs):
             b = dict(self.blocks[h])
             prev = self.blocks.get(h - 1)
             b["gap_ms"] = b["timestamp_ms"] - prev["timestamp_ms"] if prev else None
+            b["gap_slots"] = (
+                round(b["gap_ms"] / slot_ms, 2) if b["gap_ms"] is not None and slot_ms else None
+            )
             b["label"] = labels.get(b["proposer"])
+            expected = validators[h % len(validators)] if validators else None
+            b["slot"] = h % len(validators) if validators else None
+            b["expected"] = expected
+            b["expected_label"] = labels.get(expected) if expected else None
+            b["on_schedule"] = expected is None or b["proposer"] == expected
             out.append(b)
         return out
 

@@ -456,3 +456,33 @@ def test_a_read_that_never_ends_counts_as_unreachable() -> None:
         release.set()
     c.poll(NOW + 2000)  # the late answer arrives and the node is back
     assert c.nodes["node-2"].reachable
+
+
+
+def test_schedule_fields_show_block_validator_and_node() -> None:
+    c, _ = _cluster()
+    c.poll(NOW + 500)
+    s = c.snapshot(NOW + 500)
+    order = [v["address"] for v in sorted(s["validators"], key=lambda v: v["slot"])]
+    assert len(order) == 3
+    for b in s["recent_blocks"]:
+        # round-0 rule from chain-core/src/consensus.rs: validators[height % len]
+        assert b["slot"] == b["height"] % 3
+        assert b["expected"] == order[b["height"] % 3]
+        assert b["on_schedule"] == (b["proposer"] == b["expected"])
+        assert b["expected_label"] == f"node-{b['height'] % 3}"
+    for v in s["validators"]:
+        assert v["node"] == v["label"] and v["endpoint"] == f"{v['label']}:7000"
+        assert v["node_reachable"] is True
+    json.dumps(s)
+
+
+def test_block_by_another_validator_is_off_schedule() -> None:
+    c, _ = _cluster()
+    c.poll(NOW + 500)
+    tip = c.blocks[max(c.blocks)]
+    wrong = next(v for v in c.reference_reader().metrics().validators if v != tip["proposer"])
+    c.blocks[tip["height"]] = {**tip, "proposer": wrong}
+    s = c.snapshot(NOW + 500)
+    top = s["recent_blocks"][0]
+    assert top["height"] == tip["height"] and top["on_schedule"] is False
