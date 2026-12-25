@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chain_core::{
-    Block, Chain, ChainError, ChainMetrics, GenesisConfig, Hash, Keypair, Transaction,
+    Block, Chain, ChainError, ChainMetrics, GenesisConfig, GovVote, Hash, ImportOutcome, Keypair,
+    Transaction,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -24,18 +25,21 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Outgoing messages buffered per peer; a peer that falls this far behind
 /// misses gossip and catches up through `GetBlocks` later.
 const PEER_QUEUE: usize = 1024;
-/// Remembered transaction ids and block hashes, to stop gossip loops.
+/// Remembered transaction ids, vote ids and block hashes, to stop gossip
+/// loops.
 const SEEN_CAPACITY: usize = 50_000;
+/// When a block's parent is unknown, ask for this many blocks below our
+/// height as well, so a short fork can be fetched in one round trip.
+const SYNC_OVERLAP: u64 = 16;
 
 pub struct NodeConfig {
     pub listen: SocketAddr,
     /// Peers to dial and keep reconnecting to.
     pub peers: Vec<SocketAddr>,
     pub genesis: GenesisConfig,
-    /// Signing key when this node is a validator.
+    /// Signing key when this node is a validator. It produces a block in
+    /// each slot it owns; the slot length comes from the genesis config.
     pub validator: Option<Keypair>,
-    /// How often a validator checks whether it holds the next slot.
-    pub slot: Duration,
     pub max_peers: usize,
 }
 
@@ -46,7 +50,6 @@ impl NodeConfig {
             peers: vec![],
             genesis,
             validator: None,
-            slot: Duration::from_millis(1_000),
             max_peers: 32,
         }
     }
@@ -69,9 +72,6 @@ struct Shared {
     peers: Mutex<HashMap<u64, Peer>>,
     seen: Mutex<Seen>,
     next_peer_id: AtomicU64,
-    /// Highest height any peer has claimed. A validator that is behind it
-    /// waits to sync instead of producing a block on a stale tip.
-    best_peer_height: AtomicU64,
     max_peers: usize,
     tasks: Mutex<JoinSet<()>>,
 }
@@ -79,7 +79,8 @@ struct Shared {
 impl Node {
     pub async fn start(cfg: NodeConfig) -> anyhow::Result<Node> {
         let chain = Chain::new(cfg.genesis)?;
-        let genesis = chain.block(0).expect("genesis").hash();
+        let genesis = chain.genesis_hash();
+        let slot_ms = chain.slot_ms();
         let listener = TcpListener::bind(cfg.listen).await?;
         let local_addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -88,7 +89,6 @@ impl Node {
             peers: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
             next_peer_id: AtomicU64::new(1),
-            best_peer_height: AtomicU64::new(0),
             max_peers: cfg.max_peers,
             tasks: Mutex::new(JoinSet::new()),
         });
@@ -111,8 +111,7 @@ impl Node {
         }
         if let Some(kp) = cfg.validator {
             let s = shared.clone();
-            let slot = cfg.slot;
-            shared.spawn(async move { s.produce_loop(kp, slot).await });
+            shared.spawn(async move { s.produce_loop(kp, slot_ms).await });
         }
         Ok(Node { shared, local_addr })
     }
@@ -145,10 +144,12 @@ impl Node {
 
     /// Add a transaction to the local mempool and gossip it.
     pub fn submit_transaction(&self, tx: Transaction) -> Result<Hash, ChainError> {
-        let id = self.shared.chain().submit_transaction(tx.clone())?;
-        self.shared.seen().insert(id);
-        self.shared.broadcast(Message::Tx { tx }, None);
-        Ok(id)
+        self.shared.accept_tx(tx, None)
+    }
+
+    /// Add a governance vote to the local pool and gossip it.
+    pub fn submit_vote(&self, vote: GovVote) -> Result<Hash, ChainError> {
+        self.shared.accept_vote(vote, None)
     }
 }
 
@@ -237,6 +238,14 @@ impl Shared {
                     let metrics = self.chain().metrics();
                     tx.try_send(Message::Metrics { metrics }).is_ok()
                 }
+                (_, Message::SubmitTx { tx: t }) => {
+                    let reply = submission_reply(self.accept_tx(t, None));
+                    tx.try_send(reply).is_ok()
+                }
+                (_, Message::SubmitVote { vote }) => {
+                    let reply = submission_reply(self.accept_vote(vote, None));
+                    tx.try_send(reply).is_ok()
+                }
                 (
                     None,
                     Message::Hello {
@@ -304,11 +313,10 @@ impl Shared {
             id
         };
         info!(%addr, height, "peer connected");
-        self.note_peer_height(height);
         let ours = self.chain().height();
         if height > ours {
             let _ = tx.try_send(Message::GetBlocks {
-                from: ours + 1,
+                from: ours.saturating_sub(SYNC_OVERLAP).max(1),
                 limit: MAX_BLOCKS_PER_REPLY,
             });
         }
@@ -317,7 +325,12 @@ impl Shared {
 
     fn on_message(&self, from: u64, msg: Message, reply: &mpsc::Sender<Message>) {
         match msg {
-            Message::Tx { tx } => self.on_tx(from, tx),
+            Message::Tx { tx } => {
+                let _ = self.accept_tx(tx, Some(from));
+            }
+            Message::Vote { vote } => {
+                let _ = self.accept_vote(vote, Some(from));
+            }
             Message::Block { block } => self.on_block(from, block, reply),
             Message::GetBlocks { from: start, limit } => {
                 let limit = limit.min(MAX_BLOCKS_PER_REPLY) as u64;
@@ -330,19 +343,50 @@ impl Shared {
                 let _ = reply.try_send(Message::Blocks { blocks });
             }
             Message::Blocks { blocks } => self.on_blocks(blocks, reply),
-            Message::Metrics { .. } | Message::Hello { .. } | Message::GetMetrics => {}
+            Message::Hello { .. }
+            | Message::GetMetrics
+            | Message::Metrics { .. }
+            | Message::SubmitTx { .. }
+            | Message::SubmitVote { .. }
+            | Message::Submitted { .. }
+            | Message::Rejected { .. } => {}
         }
     }
 
-    fn on_tx(&self, from: u64, tx: Transaction) {
+    /// Take a transaction from a peer (`from`) or a client (`None`): admit it
+    /// to the mempool and gossip it on.
+    fn accept_tx(&self, tx: Transaction, from: Option<u64>) -> Result<Hash, ChainError> {
         let id = tx.id();
         if !self.seen().insert(id) {
-            return;
+            return Err(ChainError::DuplicateTransaction);
         }
-        match self.chain().submit_transaction(tx.clone()) {
-            Ok(_) => self.broadcast(Message::Tx { tx }, Some(from)),
-            Err(e) => debug!(error = %e, "rejected gossiped transaction"),
+        let res = self.chain().submit_transaction(tx.clone());
+        match &res {
+            Ok(_) => self.broadcast(Message::Tx { tx }, from),
+            Err(e) => {
+                // Forget it, so it can be taken later if the reason was
+                // temporary (a full mempool, a fee floor that comes down).
+                self.seen().remove(&id);
+                debug!(error = %e, "rejected transaction");
+            }
         }
+        res
+    }
+
+    fn accept_vote(&self, vote: GovVote, from: Option<u64>) -> Result<Hash, ChainError> {
+        let id = vote.id();
+        if !self.seen().insert(id) {
+            return Err(ChainError::DuplicateVoteInPool);
+        }
+        let res = self.chain().submit_vote(vote.clone());
+        match &res {
+            Ok(_) => self.broadcast(Message::Vote { vote }, from),
+            Err(e) => {
+                self.seen().remove(&id);
+                debug!(error = %e, "rejected vote");
+            }
+        }
+        res
     }
 
     fn on_block(&self, from: u64, block: Block, reply: &mpsc::Sender<Message>) {
@@ -358,62 +402,70 @@ impl Shared {
             return;
         }
         let h = block.header.height;
-        self.note_peer_height(h);
-        let mut chain = self.chain();
-        let ours = chain.height();
-        if h <= ours {
-            return;
-        }
-        if h > ours + 1 {
-            // We are behind: forget the block so it can be taken again
-            // once the gap is filled, and ask this peer for the gap.
-            drop(chain);
-            self.seen().remove(&hash);
-            let _ = reply.try_send(Message::GetBlocks {
-                from: ours + 1,
-                limit: MAX_BLOCKS_PER_REPLY,
-            });
-            return;
-        }
-        match chain.import_block(block.clone()) {
-            Ok(()) => {
-                drop(chain);
-                debug!(height = h, "imported gossiped block");
+        let result = self.chain().import_block(block.clone());
+        match result {
+            Ok(ImportOutcome::Known) => {}
+            Ok(outcome) => {
+                debug!(height = h, ?outcome, "imported gossiped block");
+                // Side-chain blocks are passed on too: peers need them to
+                // apply fork choice themselves.
                 self.broadcast(Message::Block { block }, Some(from));
+            }
+            Err(ChainError::UnknownParent) => {
+                // We are behind or on another branch. Forget the block so it
+                // can be taken again, and ask this peer for its recent
+                // blocks, a little below where the branches may part.
+                self.seen().remove(&hash);
+                let ours = self.chain().height();
+                let _ = reply.try_send(Message::GetBlocks {
+                    from: ours
+                        .min(h.saturating_sub(1))
+                        .saturating_sub(SYNC_OVERLAP)
+                        .max(1),
+                    limit: MAX_BLOCKS_PER_REPLY,
+                });
             }
             Err(e) => warn!(height = h, error = %e, "rejected gossiped block"),
         }
     }
 
     fn on_blocks(&self, blocks: Vec<Block>, reply: &mpsc::Sender<Message>) {
+        let Some(first) = blocks.first().map(|b| b.header.height) else {
+            return;
+        };
         let full_batch = blocks.len() as u32 >= MAX_BLOCKS_PER_REPLY;
+        let mut last = first;
         let mut chain = self.chain();
-        let mut all_ok = true;
-        for block in blocks {
-            let h = block.header.height;
-            if h <= chain.height() {
-                continue;
-            }
+        for (i, block) in blocks.into_iter().enumerate() {
             let hash = block.hash();
-            if let Err(e) = chain.import_block(block) {
-                warn!(height = h, error = %e, "sync: rejected block");
-                all_ok = false;
-                break;
+            last = block.header.height;
+            match chain.import_block(block) {
+                Ok(_) => {
+                    self.seen().insert(hash);
+                }
+                Err(ChainError::UnknownParent) if i == 0 && first > 1 => {
+                    // The fork point is further back: ask for an earlier
+                    // window.
+                    drop(chain);
+                    let _ = reply.try_send(Message::GetBlocks {
+                        from: first.saturating_sub(MAX_BLOCKS_PER_REPLY as u64).max(1),
+                        limit: MAX_BLOCKS_PER_REPLY,
+                    });
+                    return;
+                }
+                Err(e) => {
+                    warn!(height = last, error = %e, "sync: rejected block");
+                    return;
+                }
             }
-            self.seen().insert(hash);
         }
-        let height = chain.height();
         drop(chain);
-        if full_batch && all_ok {
+        if full_batch {
             let _ = reply.try_send(Message::GetBlocks {
-                from: height + 1,
+                from: last + 1,
                 limit: MAX_BLOCKS_PER_REPLY,
             });
         }
-    }
-
-    fn note_peer_height(&self, h: u64) {
-        self.best_peer_height.fetch_max(h, Ordering::Relaxed);
     }
 
     fn broadcast(&self, msg: Message, except: Option<u64>) {
@@ -428,29 +480,35 @@ impl Shared {
         }
     }
 
-    async fn produce_loop(self: Arc<Self>, kp: Keypair, slot: Duration) {
+    /// Produce a block in each slot this validator owns. The loop wakes a
+    /// few times per slot, so a block goes out soon after its slot starts.
+    async fn produce_loop(self: Arc<Self>, kp: Keypair, slot_ms: u64) {
         let me = kp.address();
-        let mut tick = tokio::time::interval(slot);
+        let mut tick = tokio::time::interval(Duration::from_millis((slot_ms / 4).max(10)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_slot = 0;
         loop {
             tick.tick().await;
+            let now = now_ms();
             let block = {
                 let mut chain = self.chain();
-                if chain.next_proposer() != me {
+                let slot = chain.slot_at(now);
+                if slot <= last_slot || slot <= chain.tip().header.slot {
                     continue;
                 }
-                if chain.height() < self.best_peer_height.load(Ordering::Relaxed) {
-                    debug!("behind peers; syncing before producing");
+                if chain.slot_owner(slot) != me {
                     continue;
                 }
-                let ts = now_ms().max(chain.tip().header.timestamp_ms + 1);
-                chain.produce_block(&kp, ts)
+                last_slot = slot;
+                chain.produce_block(&kp, now)
             };
             match block {
                 Ok(block) => {
                     info!(
                         height = block.header.height,
+                        slot = block.header.slot,
                         txs = block.txs.len(),
+                        votes = block.votes.len(),
                         "produced block"
                     );
                     self.seen().insert(block.hash());
@@ -459,6 +517,15 @@ impl Shared {
                 Err(e) => warn!(error = %e, "block production failed"),
             }
         }
+    }
+}
+
+fn submission_reply(res: Result<Hash, ChainError>) -> Message {
+    match res {
+        Ok(id) => Message::Submitted { id },
+        Err(e) => Message::Rejected {
+            reason: e.to_string(),
+        },
     }
 }
 

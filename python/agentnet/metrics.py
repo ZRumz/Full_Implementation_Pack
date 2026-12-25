@@ -4,6 +4,24 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from agentnet.actions import Action, action_from_dict
+
+
+@dataclass(frozen=True)
+class PendingProposal:
+    action: Action
+    voters: tuple[str, ...]
+    votes_needed: int
+
+
+@dataclass(frozen=True)
+class GovEvent:
+    height: int
+    action: Action
+    voters: tuple[str, ...]
+    enacted: bool
+    error: str | None = None
+
 
 @dataclass(frozen=True)
 class ChainMetrics:
@@ -11,14 +29,20 @@ class ChainMetrics:
 
     height: int
     tip_hash: str
+    tip_slot: int
     tip_timestamp_ms: int
+    slot_ms: int
     mempool_size: int
     mempool_capacity: int
     fee_floor: int
     max_block_txs: int
     validators: tuple[str, ...]
-    next_proposer: str
+    pending_votes: int = 0
     blocks_by_proposer: dict[str, int] = field(default_factory=dict)
+    #: Slots each validator has missed since it last produced a block.
+    missed_in_a_row: dict[str, int] = field(default_factory=dict)
+    pending_proposals: tuple[PendingProposal, ...] = ()
+    governance_events: tuple[GovEvent, ...] = ()
     total_supply: int = 0
 
     @property
@@ -30,14 +54,33 @@ class ChainMetrics:
         return cls(
             height=int(d["height"]),
             tip_hash=str(d["tip_hash"]),
+            tip_slot=int(d["tip_slot"]),
             tip_timestamp_ms=int(d["tip_timestamp_ms"]),
+            slot_ms=int(d["slot_ms"]),
             mempool_size=int(d["mempool_size"]),
             mempool_capacity=int(d["mempool_capacity"]),
             fee_floor=int(d["fee_floor"]),
             max_block_txs=int(d["max_block_txs"]),
             validators=tuple(d["validators"]),
-            next_proposer=str(d["next_proposer"]),
+            pending_votes=int(d.get("pending_votes", 0)),
             blocks_by_proposer={str(k): int(v) for k, v in d["blocks_by_proposer"].items()},
+            missed_in_a_row={str(k): int(v) for k, v in d.get("missed_in_a_row", {}).items()},
+            pending_proposals=tuple(
+                PendingProposal(
+                    action_from_dict(p["action"]), tuple(p["voters"]), int(p["votes_needed"])
+                )
+                for p in d.get("pending_proposals", [])
+            ),
+            governance_events=tuple(
+                GovEvent(
+                    int(e["height"]),
+                    action_from_dict(e["action"]),
+                    tuple(e["voters"]),
+                    bool(e["enacted"]),
+                    e.get("error"),
+                )
+                for e in d.get("governance_events", [])
+            ),
             total_supply=int(d["total_supply"]),
         )
 

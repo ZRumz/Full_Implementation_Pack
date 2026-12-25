@@ -24,6 +24,10 @@ fn json<T: serde::Serialize>(v: &T) -> PyResult<String> {
     serde_json::to_string(v).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+fn parse<T: serde::de::DeserializeOwned>(s: &str) -> PyResult<T> {
+    serde_json::from_str(s).map_err(|e| ChainError::new_err(e.to_string()))
+}
+
 /// An ed25519 signing key.
 #[pyclass(name = "Keypair", module = "agentnet._chain", frozen)]
 struct PyKeypair(core::Keypair);
@@ -53,18 +57,28 @@ impl PyKeypair {
     }
 }
 
-/// A single-node chain: ledger, validator schedule and mempool.
+/// Sign a governance vote for `action_json` (e.g.
+/// `{"kind": "set_fee_floor", "floor": 5}`), live through block
+/// `expires_at`. Returns the vote as JSON, ready to submit to a node.
+#[pyfunction]
+fn sign_vote(voter: &PyKeypair, action_json: &str, expires_at: u64) -> PyResult<String> {
+    let action: core::GovAction = parse(action_json)?;
+    json(&core::GovVote::new_signed(&voter.0, action, expires_at))
+}
+
+/// One node's view of the chain: block tree, fork choice, state, mempool.
 #[pyclass(name = "Chain", module = "agentnet._chain")]
 struct PyChain(core::Chain);
 
 #[pymethods]
 impl PyChain {
     #[new]
-    #[pyo3(signature = (validators, allocations, *, timestamp_ms=0, max_block_txs=500, mempool_size=10_000, fee_floor=1))]
+    #[pyo3(signature = (validators, allocations, *, timestamp_ms=0, slot_ms=1_000, max_block_txs=500, mempool_size=10_000, fee_floor=1))]
     fn new(
         validators: Vec<String>,
         allocations: HashMap<String, u64>,
         timestamp_ms: u64,
+        slot_ms: u64,
         max_block_txs: usize,
         mempool_size: usize,
         fee_floor: u64,
@@ -73,15 +87,15 @@ impl PyChain {
             .iter()
             .map(|v| addr(v))
             .collect::<PyResult<Vec<_>>>()?;
-        let mut allocs = allocations
+        let allocations = allocations
             .iter()
             .map(|(a, b)| Ok((addr(a)?, *b)))
             .collect::<PyResult<Vec<_>>>()?;
-        allocs.sort();
         let cfg = core::GenesisConfig {
             validators,
-            allocations: allocs,
+            allocations,
             timestamp_ms,
+            slot_ms,
             max_block_txs,
             mempool_size,
             fee_floor,
@@ -95,8 +109,13 @@ impl PyChain {
     }
 
     #[getter]
-    fn next_proposer(&self) -> String {
-        self.0.next_proposer().to_hex()
+    fn slot_ms(&self) -> u64 {
+        self.0.slot_ms()
+    }
+
+    /// Validator that may propose on the current tip in `slot`.
+    fn slot_owner(&self, slot: u64) -> String {
+        self.0.slot_owner(slot).to_hex()
     }
 
     fn balance(&self, address: &str) -> PyResult<u64> {
@@ -124,7 +143,27 @@ impl PyChain {
             .map_err(err)
     }
 
-    /// Produce the next block as `proposer`. Returns the block as JSON.
+    /// Sign a governance vote with `voter` and add it to the vote pool.
+    /// Returns the vote id.
+    fn cast_vote(
+        &mut self,
+        voter: &PyKeypair,
+        action_json: &str,
+        expires_at: u64,
+    ) -> PyResult<String> {
+        let action: core::GovAction = parse(action_json)?;
+        let vote = core::GovVote::new_signed(&voter.0, action, expires_at);
+        self.0.submit_vote(vote).map(|h| h.to_hex()).map_err(err)
+    }
+
+    /// Add an already signed vote (JSON from `sign_vote`) to the pool.
+    fn submit_vote(&mut self, vote_json: &str) -> PyResult<String> {
+        let vote: core::GovVote = parse(vote_json)?;
+        self.0.submit_vote(vote).map(|h| h.to_hex()).map_err(err)
+    }
+
+    /// Produce the block for the slot `timestamp_ms` falls in, as
+    /// `proposer`. Returns the block as JSON.
     fn produce_block(&mut self, proposer: &PyKeypair, timestamp_ms: u64) -> PyResult<String> {
         let block = self
             .0
@@ -133,13 +172,21 @@ impl PyChain {
         json(&block)
     }
 
-    /// Validate and append a block given as JSON (e.g. from a peer).
-    fn import_block(&mut self, block_json: &str) -> PyResult<()> {
-        let block: core::Block =
-            serde_json::from_str(block_json).map_err(|e| ChainError::new_err(e.to_string()))?;
-        self.0.import_block(block).map_err(err)
+    /// Validate and add a block given as JSON (e.g. from a peer). Returns
+    /// `"known"`, `"extended"`, `"side_chain"` or `"reorg"`.
+    fn import_block(&mut self, block_json: &str) -> PyResult<String> {
+        let block: core::Block = parse(block_json)?;
+        let outcome = self.0.import_block(block).map_err(err)?;
+        Ok(match outcome {
+            core::ImportOutcome::Known => "known",
+            core::ImportOutcome::Extended => "extended",
+            core::ImportOutcome::Reorg { .. } => "reorg",
+            core::ImportOutcome::SideChain => "side_chain",
+        }
+        .to_string())
     }
 
+    /// Canonical block at `height` as JSON.
     fn block_json(&self, height: u64) -> PyResult<Option<String>> {
         self.0.block(height).map(json).transpose()
     }
@@ -147,24 +194,13 @@ impl PyChain {
     fn metrics_json(&self) -> PyResult<String> {
         json(&self.0.metrics())
     }
-
-    fn add_validator(&mut self, address: &str) -> PyResult<()> {
-        self.0.add_validator(addr(address)?).map_err(err)
-    }
-
-    fn remove_validator(&mut self, address: &str) -> PyResult<()> {
-        self.0.remove_validator(&addr(address)?).map_err(err)
-    }
-
-    fn set_fee_floor(&mut self, floor: u64) {
-        self.0.set_fee_floor(floor);
-    }
 }
 
 #[pymodule]
 fn _chain(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyKeypair>()?;
     m.add_class::<PyChain>()?;
+    m.add_function(wrap_pyfunction!(sign_vote, m)?)?;
     m.add("ChainError", m.py().get_type::<ChainError>())?;
     Ok(())
 }

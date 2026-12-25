@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::Address;
 use crate::error::{ChainError, Result};
 
-/// Proof-of-authority validator set with a round-robin schedule: the
-/// proposer for height `h` is `validators[h % len]`.
+/// Proof-of-authority validator set. Time is cut into slots and each slot
+/// belongs to one validator: slot `s` belongs to `validators[s % len]`. A
+/// slot whose owner is offline is simply skipped, so the chain keeps going.
 ///
 /// Membership changes are the main lever the management agents have over
 /// consensus, so they are explicit, validated operations.
@@ -43,8 +44,28 @@ impl ValidatorSet {
         self.validators.contains(addr)
     }
 
-    pub fn proposer_for(&self, height: u64) -> Address {
-        self.validators[(height % self.validators.len() as u64) as usize]
+    pub fn proposer_for(&self, slot: u64) -> Address {
+        self.validators[(slot % self.validators.len() as u64) as usize]
+    }
+
+    /// How many slots in `first..=last` belong to each validator.
+    pub fn slots_owned(&self, first: u64, last: u64) -> Vec<(Address, u64)> {
+        let n = self.validators.len() as u64;
+        // number of s in 0..=x with s % n == i
+        let upto = |x: u64, i: u64| if x < i { 0 } else { (x - i) / n + 1 };
+        self.validators
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let i = i as u64;
+                let count = if last < first {
+                    0
+                } else {
+                    upto(last, i) - if first == 0 { 0 } else { upto(first - 1, i) }
+                };
+                (*v, count)
+            })
+            .collect()
     }
 
     pub fn add(&mut self, addr: Address) -> Result<()> {
@@ -85,6 +106,18 @@ mod tests {
         let set = ValidatorSet::new(vec![addr("a"), addr("b"), addr("c")]).unwrap();
         assert_eq!(set.proposer_for(0), addr("a"));
         assert_eq!(set.proposer_for(4), addr("b"));
+    }
+
+    #[test]
+    fn slots_owned_matches_brute_force() {
+        let set = ValidatorSet::new(vec![addr("a"), addr("b"), addr("c")]).unwrap();
+        for (first, last) in [(0, 0), (1, 7), (5, 5), (3, 2), (10, 1000)] {
+            let fast = set.slots_owned(first, last);
+            for (v, count) in fast {
+                let slow = (first..=last).filter(|s| set.proposer_for(*s) == v).count();
+                assert_eq!(count as usize, slow, "{first}..={last}");
+            }
+        }
     }
 
     #[test]
