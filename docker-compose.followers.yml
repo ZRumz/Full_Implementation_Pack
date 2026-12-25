@@ -1,0 +1,82 @@
+# Thêm node theo dõi (không phải validator): follower-2, follower-3 và follower-4..8.
+# Mỗi node chỉ dial node-0, node-1, node-2, nên không đổi cấu hình của node cũ.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.followers.yml config   # kiểm tra
+#   docker compose -f docker-compose.yml -f docker-compose.followers.yml up -d --no-recreate follower-4 ...
+#
+# Không dùng --build khi thêm node: build lại image có thể làm compose recreate
+# các node đang chạy. Chỉ liệt kê tên service mới, và thêm --no-deps nếu cần.
+#
+# Node theo dõi không có --key nên không đề xuất khối. Genesis (--validators,
+# --alloc, --slot-ms, --proposer-timeout-slots) phải giống hệt các node khác,
+# nếu không hash genesis sẽ lệch và node từ chối kết nối (xem ARCHITECTURE.md mục 4).
+# Mỗi node mới dial node-0 và node-1 để vào mạng.
+
+x-follower: &follower
+  build:
+    context: .
+    dockerfile: docker/node.Dockerfile
+  image: agentnet-node:dev
+  restart: unless-stopped
+  environment:
+    RUST_LOG: info
+  networks: [chain]
+
+services:
+  follower-2:
+    <<: *follower
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+              "--peer", "node-0:7000", "--peer", "node-1:7000"]
+    volumes: ["follower-2-data:/data"]
+    depends_on: [node-0, node-1]
+
+  follower-3:
+    <<: *follower
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+              "--peer", "node-0:7000", "--peer", "node-2:7000"]
+    volumes: ["follower-3-data:/data"]
+    depends_on: [node-0, node-2]
+
+  follower-4:
+    <<: *follower
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+              "--peer", "node-0:7000", "--peer", "node-1:7000"]
+    volumes: ["follower-4-data:/data"]
+    depends_on: [node-0, node-1]
+
+  follower-5:
+    <<: *follower
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+              "--peer", "node-1:7000", "--peer", "node-2:7000"]
+    volumes: ["follower-5-data:/data"]
+    depends_on: [node-1, node-2]
+
+  follower-6:
+    <<: *follower
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+              "--peer", "node-0:7000", "--peer", "node-2:7000"]
+    volumes: ["follower-6-data:/data"]
+    depends_on: [node-0, node-2]
+
+  follower-7:
+    <<: *follower
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+              "--peer", "node-0:7000", "--peer", "node-1:7000", "--peer", "node-2:7000"]
+    volumes: ["follower-7-data:/data"]
+    depends_on: [node-0, node-1, node-2]
+
+  follower-8:
+    <<: *follower
+    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+              "--peer", "node-1:7000", "--peer", "node-0:7000"]
+    volumes: ["follower-8-data:/data"]
+    depends_on: [node-1, node-0]
+
+volumes:
+  follower-2-data: {}
+  follower-3-data: {}
+  follower-4-data: {}
+  follower-5-data: {}
+  follower-6-data: {}
+  follower-7-data: {}
+  follower-8-data: {}
