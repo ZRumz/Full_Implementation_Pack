@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 
+from agentnet.console.auth import AuthConfigError, ProxyAuth
 from agentnet.console.server import ConsoleServer, poll_forever
 from agentnet.console.state import (
     Approvals,
@@ -49,6 +50,18 @@ def main(argv: list[str] | None = None) -> int:
         help="approver signatures an ActionToken would need; shown only, still an open decision",
     )
     p.add_argument(
+        "--trusted-proxies",
+        default=os.environ.get("CONSOLE_TRUSTED_PROXIES", ""),
+        metavar="CIDR,...",
+        help="addresses of the SSO proxy; when set, only it may reach the console (SSO on)",
+    )
+    p.add_argument(
+        "--allowed-groups",
+        default=os.environ.get("CONSOLE_ALLOWED_GROUPS", ""),
+        metavar="GROUP,...",
+        help="SSO groups that may read the console; required with --trusted-proxies",
+    )
+    p.add_argument(
         "--check", action="store_true", help="read every node once, print the result and exit"
     )
     p.add_argument("-v", "--verbose", action="store_true")
@@ -64,7 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         targets = parse_nodes(spec)
         approvals = Approvals.parse(args.approvals)
-    except ValueError as e:
+        auth = ProxyAuth.from_settings(args.trusted_proxies, args.allowed_groups)
+    except (ValueError, AuthConfigError) as e:
         p.error(str(e))
     config = ConsoleConfig(poll_ms=args.poll_ms, approvals=approvals)
     collector = Collector(targets, config)
@@ -81,8 +95,9 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
     poller = threading.Thread(target=poll_forever, args=(collector, stop), daemon=True)
     poller.start()
-    server = ConsoleServer((host, int(port)), collector)
-    log.info("console on http://%s:%s (read-only)", host, port)
+    server = ConsoleServer((host, int(port)), collector, auth)
+    log.info("console on http://%s:%s (read-only, %s)", host, port,
+             "SSO proxy required" if auth else "no login: keep on a private network")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -22,6 +22,7 @@ from importlib import resources
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from agentnet.console.auth import GROUPS_HEADER, USER_HEADER, ProxyAuth
 from agentnet.console.state import Collector, block_detail, summarize_block
 
 log = logging.getLogger(__name__)
@@ -47,8 +48,11 @@ def _page() -> bytes:
 class ConsoleServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, addr: tuple[str, int], collector: Collector) -> None:
+    def __init__(
+        self, addr: tuple[str, int], collector: Collector, auth: ProxyAuth | None = None
+    ) -> None:
         self.collector = collector
+        self.auth = auth
         self.page = _page()
         super().__init__(addr, _Handler)
 
@@ -79,6 +83,21 @@ class _Handler(BaseHTTPRequestHandler):
         q = parse_qs(url.query)
         path = url.path.rstrip("/") or "/"
         c = self.server.collector
+        auth = self.server.auth
+        if auth is not None and path != "/healthz":
+            status, _user = auth.check(
+                self.client_address[0],
+                self.headers.get(USER_HEADER, ""),
+                self.headers.get(GROUPS_HEADER, ""),
+            )
+            if status != HTTPStatus.OK:
+                message = {
+                    HTTPStatus.UNAUTHORIZED: "sign in through the SSO proxy",
+                    HTTPStatus.FORBIDDEN: "not allowed: the console must be reached through "
+                    "the SSO proxy, with an allowed group",
+                }[HTTPStatus(status)]
+                self._send(HTTPStatus(status), {"error": message}, head=head)
+                return
         try:
             if path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, self.server.page, "text/html; charset=utf-8", head=head)
