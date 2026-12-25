@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context};
 use chain_core::consensus::ValidatorSet;
-use chain_core::dag::quorum;
+use chain_core::dag::{quorum, Vertex};
 use chain_core::gossip::{Envelope, Message as GossipMessage, Node as GossipNode};
 use chain_core::{Address, Hash, Keypair};
 use serde::{Deserialize, Serialize};
@@ -162,6 +162,48 @@ struct Shared {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The next round this validator may propose. Only [`DagNet::step`] moves it.
     next_round: Mutex<u64>,
+    /// File the DAG vertices are appended to, once [`DagNet::restore_from`] set it.
+    /// Held while vertices are written, so they reach the file in insertion
+    /// order: a parent is always written before its children.
+    log: Mutex<Option<PathBuf>>,
+}
+
+/// File, inside the data dir, where every vertex this node stores is appended.
+pub const VERTEX_LOG: &str = "dag-vertices.jsonl";
+
+/// Appends one vertex as a JSON line and syncs it to disk.
+fn append_vertex(path: &Path, v: &Vertex) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut line = serde_json::to_vec(v)?;
+    line.push(b'\n');
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(&line)?;
+    f.sync_data()?;
+    Ok(())
+}
+
+/// Reads the vertices stored at `path`, oldest first. A missing file is empty.
+/// A last line that does not parse is a write cut short by a crash, and is
+/// ignored; a bad line anywhere else means the file is damaged, and is an error.
+pub fn load_vertices(path: &Path) -> anyhow::Result<Vec<Vertex>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        match serde_json::from_str::<Vertex>(line) {
+            Ok(v) => out.push(v),
+            Err(e) if i + 1 == lines.len() => {
+                warn!(path = %path.display(), error = %e, "ignoring a torn last line in the vertex log");
+                break;
+            }
+            Err(e) => bail!("{}: line {} is not a vertex: {e}", path.display(), i + 1),
+        }
+    }
+    Ok(out)
 }
 
 impl Shared {
@@ -169,6 +211,28 @@ impl Shared {
         let mut tasks = self.tasks.lock().unwrap();
         tasks.retain(|h| !h.is_finished());
         tasks.push(tokio::spawn(fut));
+    }
+
+    /// Writes every vertex stored since the last call to the log, if there is one.
+    /// The log lock is taken before the vertices are drained, so two callers
+    /// cannot write out of order. Always drains, so nothing piles up without a log.
+    fn persist(&self) -> anyhow::Result<()> {
+        let log = self.log.lock().unwrap();
+        let fresh = self.node.lock().unwrap().take_fresh();
+        let Some(path) = log.as_ref() else { return Ok(()) };
+        for v in &fresh {
+            append_vertex(path, v)?;
+        }
+        Ok(())
+    }
+
+    /// Handles one gossip message, stores what it added, then sends the replies.
+    fn on_message(&self, peer: Address, msg: GossipMessage) {
+        let out = self.node.lock().unwrap().handle(peer, msg);
+        if let Err(e) = self.persist() {
+            warn!(error = %e, "could not store received dag vertices; peers will send them again");
+        }
+        self.dispatch(out);
     }
 
     /// Queues each envelope on its peer. A full or missing queue drops the message.
@@ -204,10 +268,7 @@ async fn run_session(shared: Arc<Shared>, stream: TcpStream, peer: Address) {
     });
     loop {
         match read_frame(&mut rd).await {
-            Ok(Wire::Gossip { msg }) => {
-                let out = shared.node.lock().unwrap().handle(peer, msg);
-                shared.dispatch(out);
-            }
+            Ok(Wire::Gossip { msg }) => shared.on_message(peer, msg),
             Ok(_) => {
                 warn!(%peer, "unexpected frame after handshake; closing");
                 break;
@@ -302,6 +363,7 @@ impl DagNet {
             dropped: AtomicU64::new(0),
             tasks: Mutex::new(Vec::new()),
             next_round: Mutex::new(0),
+            log: Mutex::new(None),
         });
 
         let s = shared.clone();
@@ -363,9 +425,35 @@ impl DagNet {
         self.shared.dropped.load(Ordering::Relaxed)
     }
 
+    /// Loads the vertices stored in `dir` back into the DAG, then keeps storing
+    /// every vertex this node adds there. Call it once, right after `bind`.
+    /// Returns how many vertices were restored.
+    ///
+    /// Without this a cold restart of every validator stalls: each one needs a
+    /// quorum of the previous round, and no validator holds any vertex of that
+    /// round in memory any more.
+    pub fn restore_from(&self, dir: &Path) -> anyhow::Result<usize> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(VERTEX_LOG);
+        let vertices = load_vertices(&path)?;
+        let n = vertices.len();
+        {
+            let mut node = self.shared.node.lock().unwrap();
+            for v in vertices {
+                let id = v.id();
+                node.restore(v).with_context(|| format!("restoring vertex {id} from {}", path.display()))?;
+            }
+        }
+        *self.shared.log.lock().unwrap() = Some(path);
+        Ok(n)
+    }
+
     /// Creates this validator's vertex for `round` and sends it to every peer.
+    /// The vertex is stored first, so a restart finds it. If storing fails, the
+    /// vertex is not sent, and the error is returned.
     pub fn propose(&self, round: u64, parents: Vec<Hash>, payload: Hash) -> anyhow::Result<()> {
         let out = self.shared.node.lock().unwrap().propose(round, parents, payload)?;
+        self.shared.persist()?;
         self.shared.dispatch(out);
         Ok(())
     }
@@ -637,6 +725,98 @@ mod tests {
         let mut rev: Vec<Address> = kps.iter().map(|k| k.address()).collect();
         rev.reverse();
         assert_eq!(set_digest(&a), set_digest(&ValidatorSet::new(rev).unwrap()));
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("agentnet-dagnet-{}-{name}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Binds one node per validator, each on its own data dir, restores it and
+    /// connects the whole set.
+    async fn cluster_in(dirs: &[std::path::PathBuf], kps: &[Keypair], set: &ValidatorSet) -> Vec<DagNet> {
+        let mut nets = Vec::new();
+        for (kp, dir) in kps.iter().zip(dirs) {
+            let net = DagNet::bind(kp.clone(), set.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+            net.restore_from(dir).unwrap();
+            net.resume_at(RoundStore::open(dir).load().unwrap());
+            nets.push(net);
+        }
+        for (i, net) in nets.iter().enumerate() {
+            for (j, other) in nets.iter().enumerate() {
+                if i != j {
+                    net.add_peer(kps[j].address(), other.local_addr()).unwrap();
+                }
+            }
+        }
+        wait_for("every node connected", || nets.iter().all(|n| n.connected() == 3)).await;
+        nets
+    }
+
+    /// Steps every node, saving its round, until each has reached `target`.
+    async fn run_until(nets: &[DagNet], dirs: &[std::path::PathBuf], target: u64) {
+        let payload = Hash::digest(b"tip");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            for (net, dir) in nets.iter().zip(dirs) {
+                let store = RoundStore::open(dir);
+                net.step(payload, |next| store.save(next)).unwrap();
+            }
+            sleep(Duration::from_millis(10)).await;
+            if nets.iter().all(|n| n.next_round() >= target) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "rounds stalled before {target}");
+        }
+    }
+
+    /// Every validator restarts at once, holding no vertex in memory. The DAG
+    /// must come back from disk, and the cluster must keep proposing past the
+    /// restart point. Without the vertex log this stalls on the first round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cold_restart_of_every_validator_keeps_the_dag() {
+        let kps = keys(4);
+        let set = set_of(&kps);
+        let dirs: Vec<std::path::PathBuf> = (0..4).map(|i| scratch_dir(&format!("cold-{i}"))).collect();
+
+        let nets = cluster_in(&dirs, &kps, &set).await;
+        run_until(&nets, &dirs, 6).await;
+        // every node must have stored all 6 rounds x 4 authors before it stops
+        wait_for("every node stored 24 vertices", || {
+            dirs.iter().all(|d| load_vertices(&d.join(VERTEX_LOG)).unwrap().len() >= 24)
+        })
+        .await;
+        drop(nets);
+
+        let nets = cluster_in(&dirs, &kps, &set).await;
+        for net in &nets {
+            assert!(net.with_node(|n| n.dag().len()) >= 24, "the DAG was not restored");
+        }
+        run_until(&nets, &dirs, 9).await;
+        assert!(nets.iter().all(|n| n.with_node(|g| g.dag().evidence().is_empty())));
+        for dir in &dirs {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_torn_last_line_is_ignored_but_a_bad_middle_line_is_not() {
+        use std::io::Write;
+        let kp = Keypair::insecure_from_label("log-test");
+        let v = Vertex::sign(&kp, 0, Vec::new(), Hash::digest(b"p"));
+        let dir = scratch_dir("torn");
+        let path = dir.join(VERTEX_LOG);
+
+        append_vertex(&path, &v).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"round\":").unwrap();
+        assert_eq!(load_vertices(&path).unwrap(), vec![v.clone()]);
+
+        // a bad line before a good one is damage, not a torn write
+        std::fs::write(&path, format!("garbage\n{}\n", serde_json::to_string(&v).unwrap())).unwrap();
+        assert!(load_vertices(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[allow(dead_code)]

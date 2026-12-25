@@ -164,6 +164,20 @@ async fn start_dag(
 ) -> anyhow::Result<DagRunner> {
     let set = ValidatorSet::new(validators)?;
     let net = DagNet::bind(Keypair::insecure_from_label(key), set, listen).await?;
+    // restore before any peer is dialed, so no live vertex can arrive first
+    let store = match data_dir {
+        Some(dir) => {
+            let restored = net.restore_from(dir)?;
+            tracing::info!(restored, "dag vertices restored from disk");
+            let store = RoundStore::open(dir);
+            net.resume_at(store.load()?);
+            Some(store)
+        }
+        None => {
+            tracing::warn!("--dag without --data-dir: the DAG and the round counter are not kept across restarts");
+            None
+        }
+    };
     for spec in peers {
         let (label, hostport) = spec.split_once('=').context("--dag-peer must be LABEL=HOST:PORT")?;
         let addr = tokio::net::lookup_host(hostport)
@@ -173,17 +187,6 @@ async fn start_dag(
             .with_context(|| format!("{hostport} has no address"))?;
         net.add_peer(Keypair::insecure_from_label(label).address(), addr)?;
     }
-    let store = match data_dir {
-        Some(dir) => {
-            let store = RoundStore::open(dir);
-            net.resume_at(store.load()?);
-            Some(store)
-        }
-        None => {
-            tracing::warn!("--dag without --data-dir: the round counter is not kept across restarts");
-            None
-        }
-    };
     tracing::info!(listen = %net.local_addr(), round = net.next_round(), "dag gossip started");
     Ok(DagRunner { net, store })
 }

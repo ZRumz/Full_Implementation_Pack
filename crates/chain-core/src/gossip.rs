@@ -117,6 +117,9 @@ pub struct Node {
     /// Where the next checkpoint-certificate and vertex-certificate windows start.
     fin_cursor: usize,
     cert_cursor: usize,
+    /// Vertices stored since the last `take_fresh`, in insertion order. A caller
+    /// that keeps them on disk drains this after every call.
+    fresh: Vec<Vertex>,
 }
 
 /// The next `RESEND_PER_TICK` items of `all`, starting where the last call stopped.
@@ -147,7 +150,19 @@ impl Node {
             acc: chain_start(),
             fin_cursor: 0,
             cert_cursor: 0,
+            fresh: Vec::new(),
         }
+    }
+
+    /// Returns the vertices stored since the last call, oldest first, and clears the list.
+    pub fn take_fresh(&mut self) -> Vec<Vertex> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    /// Puts a vertex that this node stored before a restart back into the DAG.
+    /// Nothing is sent, acked or queued for storage again.
+    pub fn restore(&mut self, v: Vertex) -> Result<bool, DagError> {
+        self.dag.insert(v)
     }
 
     /// Highest height whose ordered prefix has a quorum certificate: FINAL.
@@ -222,6 +237,7 @@ impl Node {
         let v = Vertex::sign(&self.kp, round, parents, payload);
         let id = v.id();
         self.dag.insert(v.clone())?;
+        self.fresh.push(v.clone());
         self.record_ack(id, self.address(), self.kp.sign(&ack_bytes(&id)))?;
         let mut out = self.broadcast(Message::Vertex(v));
         out.extend(self.maybe_certify(id));
@@ -350,6 +366,7 @@ impl Node {
     fn store(&mut self, v: Vertex, out: &mut Vec<Envelope>) {
         let id = v.id();
         if self.dag.insert(v.clone()).is_ok() {
+            self.fresh.push(v.clone());
             out.extend(self.ack_to(&v, id));
         }
     }
