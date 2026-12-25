@@ -37,6 +37,17 @@ pub const CHECKPOINT_EVERY: u64 = 4;
 /// sent again by its author on the next tick, once the buffer has room.
 pub const MAX_BUFFERED: usize = 4096;
 
+/// Certificates (vertex and checkpoint) re-sent per tick. Each tick takes the
+/// next window in a rotating order, so every held certificate goes out again
+/// within a bounded number of ticks, and a tick costs the same however long the
+/// history grows. Re-sending all of them each tick overflows a peer's queue, and
+/// the overflow always hit the same tail, so those certificates never arrived.
+pub const RESEND_PER_TICK: usize = 32;
+
+/// Most missing ids asked for in one request, so a request stays well under the
+/// transport's frame limit however far a node has fallen behind.
+pub const MAX_REQUEST: usize = 256;
+
 const ACK_DOMAIN: &[u8] = b"agentnet/dag/ack/v1";
 
 /// Bytes a validator signs to acknowledge storing a vertex.
@@ -103,6 +114,21 @@ pub struct Node {
     /// How many ordered ids the checkpoint chain has absorbed, and its digest.
     chained: usize,
     acc: Hash,
+    /// Where the next checkpoint-certificate and vertex-certificate windows start.
+    fin_cursor: usize,
+    cert_cursor: usize,
+}
+
+/// The next `RESEND_PER_TICK` items of `all`, starting where the last call stopped.
+fn next_window<T: Copy>(all: &[T], cursor: &mut usize) -> Vec<T> {
+    if all.is_empty() {
+        *cursor = 0;
+        return Vec::new();
+    }
+    let start = *cursor % all.len();
+    let n = all.len().min(RESEND_PER_TICK);
+    *cursor = (start + n) % all.len();
+    (0..n).map(|i| all[(start + i) % all.len()]).collect()
 }
 
 impl Node {
@@ -119,6 +145,8 @@ impl Node {
             fin,
             chained: 0,
             acc: chain_start(),
+            fin_cursor: 0,
+            cert_cursor: 0,
         }
     }
 
@@ -236,7 +264,7 @@ impl Node {
         // a certificate for a vertex we lack: its request may have been lost
         missing.extend(self.certs.keys().filter(|id| !self.dag.contains(id)));
         if !missing.is_empty() {
-            let ids: Vec<Hash> = missing.into_iter().collect();
+            let ids: Vec<Hash> = missing.into_iter().take(MAX_REQUEST).collect();
             out.extend(self.peers().into_iter().map(|to| Envelope {
                 to,
                 msg: Message::Request(ids.clone()),
@@ -246,16 +274,20 @@ impl Node {
         for vote in self.fin.pending_own_votes() {
             out.extend(self.broadcast(Message::CheckpointVote(vote)));
         }
-        let certs: Vec<CheckpointCert> = self.fin.certs().cloned().collect();
-        for c in certs {
-            out.extend(self.broadcast(Message::CheckpointCert(c)));
+        // Certificates go out again in rotating windows. Only the author can certify
+        // its own vertex, so if the author crashed after some nodes got the
+        // certificate, the others can only learn it from a peer.
+        let heights: Vec<u64> = self.fin.certs().map(|c| c.height).collect();
+        for h in next_window(&heights, &mut self.fin_cursor) {
+            if let Some(c) = self.fin.cert(h).cloned() {
+                out.extend(self.broadcast(Message::CheckpointCert(c)));
+            }
         }
-        // Every certificate we hold goes out again. Only the author can certify its
-        // own vertex, so if the author crashed after some nodes got the certificate,
-        // the others can only learn it from a peer.
-        let certs: Vec<Certificate> = self.certs.values().cloned().collect();
-        for c in certs {
-            out.extend(self.broadcast(Message::Cert(c)));
+        let ids: Vec<Hash> = self.certs.keys().copied().collect();
+        for id in next_window(&ids, &mut self.cert_cursor) {
+            if let Some(c) = self.certs.get(&id).cloned() {
+                out.extend(self.broadcast(Message::Cert(c)));
+            }
         }
         // our own uncertified vertices are re-sent so that acks can come back
         let me = self.address();
@@ -598,6 +630,22 @@ mod tests {
             assert_eq!(run.nodes[i].dag().ordered().len() as u64, len, "live nodes ordered different lengths");
         }
         (len / CHECKPOINT_EVERY) * CHECKPOINT_EVERY
+    }
+
+    /// Re-sending is bounded per tick, and a few ticks reach every item, however many are held.
+    #[test]
+    fn resend_windows_are_bounded_and_cover_everything() {
+        let items: Vec<u64> = (0..1_000).collect();
+        let mut cursor = 0;
+        let mut seen = BTreeSet::new();
+        let ticks = items.len().div_ceil(RESEND_PER_TICK);
+        for _ in 0..ticks {
+            let w = next_window(&items, &mut cursor);
+            assert!(w.len() <= RESEND_PER_TICK);
+            seen.extend(w);
+        }
+        assert_eq!(seen.len(), items.len());
+        assert!(next_window::<u64>(&[], &mut cursor).is_empty());
     }
 
     #[test]

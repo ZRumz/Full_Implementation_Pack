@@ -550,6 +550,34 @@ mod tests {
         assert_eq!(nets[0].next_round(), 2);
     }
 
+    /// A long run keeps finalizing: FINAL moves on after the middle of the run,
+    /// and all four agree at the end. Re-sending every certificate on every tick
+    /// used to overflow the peer queues, and FINAL stopped moving.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn finality_keeps_moving_on_a_long_run_over_tcp() {
+        let (nets, _kps) = loopback(4).await;
+        wait_for("every node connected", || nets.iter().all(|n| n.connected() == 3)).await;
+        let payload = Hash::digest(b"tip");
+        let mut mid = 0;
+        for i in 0..400 {
+            for net in &nets {
+                net.step(payload, |_| Ok(())).unwrap();
+            }
+            sleep(Duration::from_millis(10)).await;
+            if i == 200 {
+                mid = nets[0].with_node(|n| n.final_height());
+            }
+        }
+        let finals = || -> Vec<u64> { nets.iter().map(|n| n.with_node(|g| g.final_height())).collect() };
+        wait_for("all nodes agree on a FINAL past the middle of the run", || {
+            let f = finals();
+            f.iter().all(|x| *x == f[0]) && f[0] > mid
+        })
+        .await;
+        let dropped: u64 = nets.iter().map(|n| n.dropped()).sum();
+        eprintln!("long run: FINAL {} (at the middle {}), dropped messages {dropped}", finals()[0], mid);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_peer_without_the_validator_key_is_refused() {
         let kps = keys(4);
