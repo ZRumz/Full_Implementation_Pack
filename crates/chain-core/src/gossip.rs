@@ -42,7 +42,7 @@ pub const MAX_BUFFERED: usize = 4096;
 /// within a bounded number of ticks, and a tick costs the same however long the
 /// history grows. Re-sending all of them each tick overflows a peer's queue, and
 /// the overflow always hit the same tail, so those certificates never arrived.
-pub const RESEND_PER_TICK: usize = 32;
+pub const RESEND_PER_TICK: usize = 8;
 
 /// Most missing ids asked for in one request, so a request stays well under the
 /// transport's frame limit however far a node has fallen behind.
@@ -117,6 +117,7 @@ pub struct Node {
     /// Where the next checkpoint-certificate and vertex-certificate windows start.
     fin_cursor: usize,
     cert_cursor: usize,
+    own_cursor: usize,
     /// Vertices stored since the last `take_fresh`, in insertion order. A caller
     /// that keeps them on disk drains this after every call.
     fresh: Vec<Vertex>,
@@ -150,6 +151,7 @@ impl Node {
             acc: chain_start(),
             fin_cursor: 0,
             cert_cursor: 0,
+            own_cursor: 0,
             fresh: Vec::new(),
         }
     }
@@ -307,14 +309,25 @@ impl Node {
         }
         // our own uncertified vertices are re-sent so that acks can come back
         let me = self.address();
-        let uncertified: Vec<Vertex> = self
+        // In windows like the certificates above: a backlog of uncertified
+        // vertices must not be re-sent in full on every tick.
+        let uncertified: Vec<Hash> = self
             .dag
             .vertices_of(me)
-            .filter(|v| !self.certs.contains_key(&v.id()))
-            .cloned()
+            .map(Vertex::id)
+            .filter(|id| !self.certs.contains_key(id))
             .collect();
-        for v in uncertified {
-            out.extend(self.broadcast(Message::Vertex(v)));
+        // Only to peers that have not acked it yet: an ack means the peer has the
+        // vertex, so sending it again only adds load to that peer's queue.
+        for id in next_window(&uncertified, &mut self.own_cursor) {
+            let Some(v) = self.dag.get(&id).cloned() else { continue };
+            let acked: Vec<Address> =
+                self.acks.get(&id).map(|a| a.iter().map(|(s, _)| *s).collect()).unwrap_or_default();
+            for to in self.peers() {
+                if !acked.contains(&to) {
+                    out.push(Envelope { to, msg: Message::Vertex(v.clone()) });
+                }
+            }
         }
         out
     }
