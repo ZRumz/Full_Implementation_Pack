@@ -9,6 +9,9 @@
 pub mod block;
 pub mod chain;
 pub mod consensus;
+pub mod dag;
+pub mod finality;
+pub mod gossip;
 pub mod crypto;
 pub mod error;
 pub mod mempool;

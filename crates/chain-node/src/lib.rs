@@ -14,6 +14,7 @@
 //! [`chain_core::Chain::import_block`], the same checks a locally produced
 //! block passes.
 
+pub mod dagnet;
 pub mod node;
 pub mod protocol;
 pub mod store;
