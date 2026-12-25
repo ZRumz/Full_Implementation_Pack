@@ -295,7 +295,9 @@ def test_http_refuses_every_write(server: str, method: str) -> None:
 
 # ---------- against a real node ----------
 
-NODE_BIN = pathlib.Path(__file__).resolve().parents[2] / "target" / "debug" / "agentnet-node"
+NODE_BIN = pathlib.Path(__file__).resolve().parents[2] / "target" / "debug" / (
+    "agentnet-node.exe" if os.name == "nt" else "agentnet-node"
+)
 
 
 @pytest.mark.skipif(not NODE_BIN.exists(), reason="build with: cargo build -p chain-node")

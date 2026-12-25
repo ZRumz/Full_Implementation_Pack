@@ -67,6 +67,16 @@ class _Handler(BaseHTTPRequestHandler):
 
     # Every method other than GET and HEAD is refused: the console reads only.
     def _refuse(self) -> None:
+        # Read the body the client sent before answering. Closing with unread
+        # bytes makes Windows reset the connection, and the client then sees
+        # a connection error instead of the 405.
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > 0:
+            self.rfile.read(min(length, 1 << 20))
+        self.close_connection = True
         self._send(
             HTTPStatus.METHOD_NOT_ALLOWED,
             {"error": "read-only console: changes need a signed ActionToken"},

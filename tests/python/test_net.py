@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import pathlib
 import socket
@@ -109,10 +110,18 @@ def test_observer_mode_records_but_does_not_apply():
     assert "observer mode" in (entry.error or "")
 
 
-NODE_BIN = pathlib.Path(__file__).resolve().parents[2] / "target" / "debug" / "agentnet-node"
+NODE_BIN = pathlib.Path(__file__).resolve().parents[2] / "target" / "debug" / (
+    "agentnet-node.exe" if os.name == "nt" else "agentnet-node"
+)
 
 
-@pytest.mark.skipif(not NODE_BIN.exists(), reason="build with: cargo build -p chain-node")
+HAS_CHAIN = importlib.util.find_spec("agentnet._chain") is not None
+
+
+@pytest.mark.skipif(
+    not (NODE_BIN.exists() and HAS_CHAIN),
+    reason="needs the node binary (cargo build -p chain-node) and agentnet._chain (maturin)",
+)
 def test_live_nodes_enact_a_vote_from_python_agents():
     from agentnet._chain import Keypair
     from agentnet.net import NodeVotingAdapter
