@@ -160,6 +160,11 @@ impl Dag {
         self.vertices.values().filter(move |v| v.author == author)
     }
 
+    /// Ids of the vertices stored for `round`, in insertion order (may include equivocations).
+    pub fn round_ids(&self, round: u64) -> &[Hash] {
+        self.rounds.get(&round).map(Vec::as_slice).unwrap_or(&[])
+    }
+
     pub fn contains(&self, id: &Hash) -> bool {
         self.vertices.contains_key(id)
     }

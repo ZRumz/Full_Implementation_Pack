@@ -20,14 +20,15 @@
 //! costs time.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, ensure};
+use anyhow::{anyhow, bail, ensure, Context};
 use chain_core::consensus::ValidatorSet;
+use chain_core::dag::quorum;
 use chain_core::gossip::{Envelope, Message as GossipMessage, Node as GossipNode};
 use chain_core::{Address, Hash, Keypair};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,8 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub const PEER_QUEUE: usize = 256;
 /// How often each node retransmits what is still missing.
 pub const TICK: Duration = Duration::from_millis(200);
+/// How often a validator checks whether it may propose its next round.
+pub const ROUND_EVERY: Duration = Duration::from_millis(500);
 const HANDSHAKE: Duration = Duration::from_secs(5);
 const REDIAL: Duration = Duration::from_millis(500);
 const PROVE_DOMAIN: &[u8] = b"agentnet/dagnet/prove/v1";
@@ -78,21 +81,14 @@ fn prove_bytes(verifier_nonce: &Hash, signer: &Address, set: &Hash) -> Vec<u8> {
     out
 }
 
-static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// A fresh nonce. `RandomState` is seeded by the OS and the counter and clock
-/// keep it unique; it is unpredictable enough to stop replay, which is all a
-/// nonce is for here.
+/// A fresh nonce: 32 bytes from the operating system's random source
+/// (`getrandom`: BCryptGenRandom on Windows, getrandom(2) on Linux), mixed
+/// with our address. A failure to read the OS source is fatal: a predictable
+/// nonce would let a recorded handshake be replayed.
 fn fresh_nonce(me: &Address) -> Hash {
-    let mut buf = Vec::with_capacity(96);
-    for _ in 0..4 {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(NONCE_COUNTER.fetch_add(1, Ordering::Relaxed));
-        buf.extend_from_slice(&h.finish().to_be_bytes());
-    }
-    buf.extend_from_slice(&me.0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    buf.extend_from_slice(&nanos.to_be_bytes());
+    let mut buf = [0u8; 64];
+    getrandom::fill(&mut buf[..32]).expect("the operating system random source failed");
+    buf[32..].copy_from_slice(&me.0);
     Hash::digest(&buf)
 }
 
@@ -164,6 +160,8 @@ struct Shared {
     next_conn: AtomicU64,
     dropped: AtomicU64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The next round this validator may propose. Only [`DagNet::step`] moves it.
+    next_round: Mutex<u64>,
 }
 
 impl Shared {
@@ -244,6 +242,45 @@ async fn dial_forever(shared: Arc<Shared>, validator: Address, addr: SocketAddr)
     }
 }
 
+/// The next DAG round this validator may sign, kept in a file so a restart
+/// never signs a round it already signed. Written with fsync and a rename,
+/// so a crash leaves either the old value or the new one.
+pub struct RoundStore {
+    path: PathBuf,
+}
+
+impl RoundStore {
+    pub fn open(dir: &Path) -> Self {
+        RoundStore { path: dir.join("dag-round") }
+    }
+
+    /// The stored round, or 0 when nothing was stored yet.
+    pub fn load(&self) -> anyhow::Result<u64> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(s) => s
+                .trim()
+                .parse()
+                .with_context(|| format!("{} does not hold a round number", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.path.display())),
+        }
+    }
+
+    pub fn save(&self, next: u64) -> anyhow::Result<()> {
+        use std::io::Write;
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = self.path.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(next.to_string().as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
 /// A validator's DAG gossip endpoint. Dropping it stops its listener, ticks and connections.
 pub struct DagNet {
     shared: Arc<Shared>,
@@ -264,6 +301,7 @@ impl DagNet {
             next_conn: AtomicU64::new(1),
             dropped: AtomicU64::new(0),
             tasks: Mutex::new(Vec::new()),
+            next_round: Mutex::new(0),
         });
 
         let s = shared.clone();
@@ -330,6 +368,59 @@ impl DagNet {
         let out = self.shared.node.lock().unwrap().propose(round, parents, payload)?;
         self.shared.dispatch(out);
         Ok(())
+    }
+
+    /// Sets the first round this validator may propose. Call it once, right
+    /// after `bind` and before the first `step`, with the value loaded from a
+    /// [`RoundStore`].
+    pub fn resume_at(&self, round: u64) {
+        *self.shared.next_round.lock().unwrap() = round;
+    }
+
+    /// The next round this validator may propose.
+    pub fn next_round(&self) -> u64 {
+        *self.shared.next_round.lock().unwrap()
+    }
+
+    /// Proposes the next round if a quorum of the previous round is already
+    /// in this node's DAG. The first round has no parents.
+    ///
+    /// `persist` receives the round that follows and must store it durably
+    /// before this returns. It runs before anything is signed, so a restart
+    /// resumes at a round that was never signed: a validator never signs two
+    /// different vertices for one round, which would be equivocation.
+    /// Returns the round proposed, or `None` if it must wait.
+    pub fn step(
+        &self,
+        payload: Hash,
+        persist: impl FnOnce(u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<u64>> {
+        let mut next = self.shared.next_round.lock().unwrap();
+        let round = *next;
+        let parents = if round == 0 {
+            Vec::new()
+        } else {
+            let node = self.shared.node.lock().unwrap();
+            let mut parents: Vec<Hash> = node
+                .dag()
+                .round_ids(round - 1)
+                .iter()
+                .filter(|id| node.dag().get(id).is_some_and(|v| self.shared.set.contains(&v.author)))
+                .copied()
+                .collect();
+            // one vertex per author: an equivocating author must not count twice
+            let mut authors = std::collections::BTreeSet::new();
+            parents.retain(|id| authors.insert(node.dag().get(id).map(|v| v.author)));
+            if parents.len() < quorum(self.shared.set.len()) {
+                return Ok(None);
+            }
+            parents.sort();
+            parents
+        };
+        persist(round + 1)?;
+        self.propose(round, parents, payload)?;
+        *next = round + 1;
+        Ok(Some(round))
     }
 
     /// Read-only access to the consensus state.
@@ -421,6 +512,42 @@ mod tests {
                 && finals.iter().all(|f| *f == finals[0] && *f > 0)
         })
         .await;
+    }
+
+    /// A round needs a quorum of the previous round, is saved before it is
+    /// signed, and a failed save signs nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_round_waits_for_a_quorum_and_is_saved_before_it_is_signed() {
+        let (nets, _kps) = loopback(4).await;
+        wait_for("every node connected", || nets.iter().all(|n| n.connected() == 3)).await;
+        let payload = Hash::digest(b"tip");
+
+        // a failed save signs nothing and keeps the round
+        assert!(nets[0].step(payload, |_| Err(anyhow!("disk full"))).is_err());
+        assert_eq!(nets[0].next_round(), 0);
+        assert!(nets[0].with_node(|n| n.dag().round_ids(0).is_empty()));
+
+        // round 0 is saved as 1 before it is signed
+        let saved = Mutex::new(Vec::new());
+        let r = nets[0]
+            .step(payload, |next| {
+                saved.lock().unwrap().push(next);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(r, Some(0));
+        assert_eq!(*saved.lock().unwrap(), vec![1]);
+        assert_eq!(nets[0].next_round(), 1);
+
+        // round 1 needs three of the four round-0 vertices; one is not enough
+        assert_eq!(nets[0].step(payload, |_| Ok(())).unwrap(), None);
+
+        for net in &nets[1..] {
+            assert_eq!(net.step(payload, |_| Ok(())).unwrap(), Some(0));
+        }
+        wait_for("three round-0 vertices", || nets[0].with_node(|n| n.dag().round_ids(0).len()) >= 3).await;
+        assert_eq!(nets[0].step(payload, |_| Ok(())).unwrap(), Some(1));
+        assert_eq!(nets[0].next_round(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
