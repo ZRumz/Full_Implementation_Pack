@@ -1,0 +1,53 @@
+# Đặt SSO (OIDC) trước bảng vận hành. Xem docs/SSO_CONSOLE.md.
+# Chưa chạy mặc định: IdP chưa được chọn. Dùng khi đã có issuer và client:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.sso.yml config --quiet
+#   docker compose -f docker-compose.yml -f docker-compose.sso.yml up -d --no-deps oauth2-proxy console
+#
+# Thiết lập:
+#   - Bảng không còn publish cổng ra host. Người dùng vào qua oauth2-proxy tại
+#     http://127.0.0.1:4180 (đặt TLS phía trước khi ra mạng thật).
+#   - Bảng nối vào mạng `edge` có IP cố định. Chỉ proxy (172.30.0.10) được tin header
+#     X-Forwarded-User/Groups; container khác trên mạng `chain` không thể mạo danh.
+#   - Thiếu bí mật OIDC_* trong .env thì compose báo lỗi, không khởi động với cấu hình rỗng.
+
+services:
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.6.0
+    restart: unless-stopped
+    environment:
+      OAUTH2_PROXY_PROVIDER: oidc
+      OAUTH2_PROXY_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:?đặt OIDC_ISSUER_URL trong .env}
+      OAUTH2_PROXY_CLIENT_ID: ${OIDC_CLIENT_ID:?đặt OIDC_CLIENT_ID trong .env}
+      OAUTH2_PROXY_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?đặt OIDC_CLIENT_SECRET trong .env}
+      OAUTH2_PROXY_COOKIE_SECRET: ${OIDC_COOKIE_SECRET:?đặt OIDC_COOKIE_SECRET trong .env}
+      OAUTH2_PROXY_REDIRECT_URL: ${OIDC_REDIRECT_URL:-http://127.0.0.1:4180/oauth2/callback}
+      OAUTH2_PROXY_OIDC_GROUPS_CLAIM: groups
+      OAUTH2_PROXY_ALLOWED_GROUPS: ${OIDC_ALLOWED_GROUPS:-console-viewer}
+      OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+      OAUTH2_PROXY_UPSTREAMS: http://console:8080
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_PASS_USER_HEADERS: "true"
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_COOKIE_EXPIRE: 8h
+      OAUTH2_PROXY_COOKIE_REFRESH: 1h
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+    ports:
+      - "127.0.0.1:4180:4180"
+    networks:
+      edge:
+        ipv4_address: 172.30.0.10
+    depends_on: [console]
+
+  console:
+    environment:
+      CONSOLE_TRUSTED_PROXIES: 172.30.0.10/32
+      CONSOLE_ALLOWED_GROUPS: ${OIDC_ALLOWED_GROUPS:-console-viewer}
+    ports: !reset []
+    networks: [chain, edge]
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
