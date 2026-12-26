@@ -133,7 +133,8 @@ async fn main() -> anyhow::Result<()> {
                         round = d.net.next_round(),
                         final_height = d.net.with_node(|n| n.final_height()),
                         connected = d.net.connected(),
-                        dropped = d.net.dropped(),
+                        dropped_full = d.net.dropped_full(),
+                        dropped_offline = d.net.dropped_offline(),
                         equivocations = d.net.with_node(|n| n.dag().evidence().len()),
                         "dag"
                     );

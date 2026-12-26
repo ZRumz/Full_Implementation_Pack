@@ -29,7 +29,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Context};
 use chain_core::consensus::ValidatorSet;
 use chain_core::dag::{quorum, Vertex};
-use chain_core::gossip::{Envelope, Message as GossipMessage, Node as GossipNode};
+use chain_core::gossip::{CertRecord, Envelope, Message as GossipMessage, Node as GossipNode, Snapshot};
 use chain_core::{Address, Hash, Keypair};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -158,34 +158,76 @@ struct Shared {
     /// Live peers: connection id (so a stale session cannot remove a newer one) and its queue.
     peers: Mutex<HashMap<Address, (u64, mpsc::Sender<GossipMessage>)>>,
     next_conn: AtomicU64,
-    dropped: AtomicU64,
+    /// Messages not queued because the peer's queue was full.
+    dropped_full: AtomicU64,
+    /// Messages not queued because the peer had no live connection. Nothing is
+    /// queued for such a peer: gossip sends again once it is back.
+    dropped_offline: AtomicU64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The next round this validator may propose. Only [`DagNet::step`] moves it.
     next_round: Mutex<u64>,
-    /// File the DAG vertices are appended to, once [`DagNet::restore_from`] set it.
-    /// Held while vertices are written, so they reach the file in insertion
-    /// order: a parent is always written before its children.
+    /// The data dir the logs and the snapshot live in, once [`DagNet::restore_from`] set it.
+    /// Held while anything is written, so the files follow the order of the node's state.
     log: Mutex<Option<PathBuf>>,
 }
 
 /// File, inside the data dir, where every vertex this node stores is appended.
 pub const VERTEX_LOG: &str = "dag-vertices.jsonl";
+/// File, inside the data dir, where every certificate this node accepts is appended.
+pub const CERT_LOG: &str = "dag-certs.jsonl";
+/// File, inside the data dir, holding the newest FINAL snapshot.
+pub const SNAPSHOT_FILE: &str = "dag-snapshot.json";
 
-/// Appends one vertex as a JSON line and syncs it to disk.
-fn append_vertex(path: &Path, v: &Vertex) -> anyhow::Result<()> {
+/// Appends values as JSON lines and syncs once, so a batch costs one sync.
+fn append_lines<T: serde::Serialize>(path: &Path, items: &[T]) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut line = serde_json::to_vec(v)?;
-    line.push(b'\n');
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    for item in items {
+        bytes.extend(serde_json::to_vec(item)?);
+        bytes.push(b'\n');
+    }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(&line)?;
+    f.write_all(&bytes)?;
     f.sync_data()?;
     Ok(())
 }
 
-/// Reads the vertices stored at `path`, oldest first. A missing file is empty.
+/// Appends one value as a JSON line and syncs it to disk.
+#[cfg(test)]
+fn append_line<T: serde::Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
+    append_lines(path, std::slice::from_ref(v))
+}
+
+/// Writes `bytes` to `path` through a temporary file: fsync, then rename, so a
+/// crash leaves the old file or the new one.
+fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+/// Rewrites a JSON-lines file with exactly `items`, atomically.
+fn rewrite_lines<T: serde::Serialize>(path: &Path, items: &[T]) -> anyhow::Result<()> {
+    let mut bytes = Vec::new();
+    for item in items {
+        bytes.extend(serde_json::to_vec(item)?);
+        bytes.push(b'\n');
+    }
+    write_atomic(path, &bytes)
+}
+
+/// Reads the JSON-lines values at `path`, oldest first. A missing file is empty.
 /// A last line that does not parse is a write cut short by a crash, and is
 /// ignored; a bad line anywhere else means the file is damaged, and is an error.
-pub fn load_vertices(path: &Path) -> anyhow::Result<Vec<Vertex>> {
+fn load_lines<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Vec<T>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -194,16 +236,33 @@ pub fn load_vertices(path: &Path) -> anyhow::Result<Vec<Vertex>> {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut out = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
-        match serde_json::from_str::<Vertex>(line) {
+        match serde_json::from_str::<T>(line) {
             Ok(v) => out.push(v),
             Err(e) if i + 1 == lines.len() => {
-                warn!(path = %path.display(), error = %e, "ignoring a torn last line in the vertex log");
+                warn!(path = %path.display(), error = %e, "ignoring a torn last line in the log");
                 break;
             }
-            Err(e) => bail!("{}: line {} is not a vertex: {e}", path.display(), i + 1),
+            Err(e) => bail!("{}: line {} does not parse: {e}", path.display(), i + 1),
         }
     }
     Ok(out)
+}
+
+/// Reads the vertices stored at `path`, oldest first. A missing file is empty.
+pub fn load_vertices(path: &Path) -> anyhow::Result<Vec<Vertex>> {
+    load_lines(path)
+}
+
+/// Reads the newest snapshot at `path`, if there is one. A snapshot is written
+/// atomically, so one that does not parse is damage, and is an error.
+fn load_snapshot(path: &Path) -> anyhow::Result<Option<Snapshot>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(
+            serde_json::from_slice(&bytes).with_context(|| format!("{} is not a snapshot", path.display()))?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 impl Shared {
@@ -213,15 +272,36 @@ impl Shared {
         tasks.push(tokio::spawn(fut));
     }
 
-    /// Writes every vertex stored since the last call to the log, if there is one.
-    /// The log lock is taken before the vertices are drained, so two callers
-    /// cannot write out of order. Always drains, so nothing piles up without a log.
+    /// Stores what the node added since the last call: appends new vertices and
+    /// certificates to their logs, and when a checkpoint became FINAL, writes a
+    /// snapshot, cuts the old rounds and rewrites the logs to match. Without a
+    /// data dir the cut still happens, in memory. Both locks are held for the
+    /// whole call, so nothing can change the node between the snapshot and the cut.
     fn persist(&self) -> anyhow::Result<()> {
-        let log = self.log.lock().unwrap();
-        let fresh = self.node.lock().unwrap().take_fresh();
-        let Some(path) = log.as_ref() else { return Ok(()) };
-        for v in &fresh {
-            append_vertex(path, v)?;
+        let dir = self.log.lock().unwrap();
+        let mut node = self.node.lock().unwrap();
+        let fresh = node.take_fresh();
+        let certs = node.take_fresh_certs();
+        if let Some(dir) = dir.as_ref() {
+            append_lines(&dir.join(VERTEX_LOG), &fresh)?;
+            append_lines(&dir.join(CERT_LOG), &certs)?;
+        }
+        if let Some(snap) = node.plan_snapshot() {
+            if let Some(dir) = dir.as_ref() {
+                write_atomic(&dir.join(SNAPSHOT_FILE), &serde_json::to_vec(&snap)?)?;
+            }
+            node.apply_snapshot(&snap);
+            let vertices = node.held_vertices();
+            if let Some(dir) = dir.as_ref() {
+                rewrite_lines(&dir.join(VERTEX_LOG), &vertices)?;
+                rewrite_lines(&dir.join(CERT_LOG), &node.held_certs())?;
+            }
+            tracing::info!(
+                final_height = snap.cert.height,
+                floor = snap.floor,
+                held = vertices.len(),
+                "dag snapshot written; old rounds cut"
+            );
         }
         Ok(())
     }
@@ -235,18 +315,20 @@ impl Shared {
         self.dispatch(out);
     }
 
-    /// Queues each envelope on its peer. A full or missing queue drops the message.
+    /// Queues each envelope on its live peer. A message for a peer with no live
+    /// connection is not queued at all; a message for a live peer whose queue is
+    /// full is dropped. The two cases are counted apart.
     fn dispatch(&self, envs: Vec<Envelope>) {
         let peers = self.peers.lock().unwrap();
         for Envelope { to, msg } in envs {
             match peers.get(&to) {
                 Some((_, tx)) => {
                     if tx.try_send(msg).is_err() {
-                        self.dropped.fetch_add(1, Ordering::Relaxed);
+                        self.dropped_full.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 None => {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.dropped_offline.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -360,7 +442,8 @@ impl DagNet {
             set_hash,
             peers: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
-            dropped: AtomicU64::new(0),
+            dropped_full: AtomicU64::new(0),
+            dropped_offline: AtomicU64::new(0),
             tasks: Mutex::new(Vec::new()),
             next_round: Mutex::new(0),
             log: Mutex::new(None),
@@ -395,6 +478,10 @@ impl DagNet {
             loop {
                 t.tick().await;
                 let out = s.node.lock().unwrap().tick();
+                // a tick can make a checkpoint certificate, which is stored before it is sent
+                if let Err(e) = s.persist() {
+                    warn!(error = %e, "could not store dag state after a tick");
+                }
                 s.dispatch(out);
             }
         });
@@ -420,31 +507,45 @@ impl DagNet {
         self.shared.peers.lock().unwrap().len()
     }
 
-    /// Messages dropped because a peer queue was full or the peer was not connected.
-    pub fn dropped(&self) -> u64 {
-        self.shared.dropped.load(Ordering::Relaxed)
+    /// Messages dropped because a live peer's queue was full.
+    pub fn dropped_full(&self) -> u64 {
+        self.shared.dropped_full.load(Ordering::Relaxed)
     }
 
-    /// Loads the vertices stored in `dir` back into the DAG, then keeps storing
-    /// every vertex this node adds there. Call it once, right after `bind`.
-    /// Returns how many vertices were restored.
+    /// Messages not sent because the peer had no live connection (a node that is
+    /// down). These are expected while a validator is down, and are not queued.
+    pub fn dropped_offline(&self) -> u64 {
+        self.shared.dropped_offline.load(Ordering::Relaxed)
+    }
+
+    /// Restores this node's state from `dir` and keeps storing into it from now on.
+    /// Call it once, right after `bind`. Returns how many vertices were restored.
     ///
-    /// Without this a cold restart of every validator stalls: each one needs a
-    /// quorum of the previous round, and no validator holds any vertex of that
-    /// round in memory any more.
+    /// The newest snapshot comes first, so the checkpoint, the floor and the ordered
+    /// tail are back. Then the vertices, then the certificates; a certificate is kept
+    /// only when its vertex is held. Without this a cold restart of every validator
+    /// stalls: no validator holds any vertex of the previous round in memory any
+    /// more, and a restarted one would start FINAL again from 0.
     pub fn restore_from(&self, dir: &Path) -> anyhow::Result<usize> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(VERTEX_LOG);
-        let vertices = load_vertices(&path)?;
-        let n = vertices.len();
-        {
-            let mut node = self.shared.node.lock().unwrap();
-            for v in vertices {
-                let id = v.id();
-                node.restore(v).with_context(|| format!("restoring vertex {id} from {}", path.display()))?;
+        let mut node = self.shared.node.lock().unwrap();
+        if let Some(snap) = load_snapshot(&dir.join(SNAPSHOT_FILE))? {
+            let h = snap.cert.height;
+            node.restore_snapshot(snap).map_err(|e| anyhow!("restoring the snapshot at height {h}: {e}"))?;
+        }
+        let vertices: Vec<Vertex> = load_vertices(&dir.join(VERTEX_LOG))?;
+        let mut n = 0;
+        for v in vertices {
+            let id = v.id();
+            if node.restore(v).with_context(|| format!("restoring vertex {id} from {}", dir.display()))? {
+                n += 1;
             }
         }
-        *self.shared.log.lock().unwrap() = Some(path);
+        for rec in load_lines::<CertRecord>(&dir.join(CERT_LOG))? {
+            node.restore_cert(rec);
+        }
+        drop(node);
+        *self.shared.log.lock().unwrap() = Some(dir.to_path_buf());
         Ok(n)
     }
 
@@ -593,7 +694,7 @@ mod tests {
 
         // every node has the same ordered prefix and the same FINAL height
         wait_for("all nodes agree on order and FINAL", || {
-            let lens: Vec<usize> = nets.iter().map(|n| n.with_node(|g| g.dag().ordered().len())).collect();
+            let lens: Vec<usize> = nets.iter().map(|n| n.with_node(|g| g.ordered_len())).collect();
             let finals: Vec<u64> = nets.iter().map(|n| n.with_node(|g| g.final_height())).collect();
             lens.iter().all(|l| *l == lens[0])
                 && lens[0] >= 4
@@ -662,8 +763,30 @@ mod tests {
             f.iter().all(|x| *x == f[0]) && f[0] > mid
         })
         .await;
-        let dropped: u64 = nets.iter().map(|n| n.dropped()).sum();
-        eprintln!("long run: FINAL {} (at the middle {}), dropped messages {dropped}", finals()[0], mid);
+        let full: u64 = nets.iter().map(|n| n.dropped_full()).sum();
+        let offline: u64 = nets.iter().map(|n| n.dropped_offline()).sum();
+        eprintln!("long run: FINAL {} (at the middle {}), full queues {full}, offline peers {offline}", finals()[0], mid);
+    }
+
+    /// A message for a peer with no live connection is counted as offline and is
+    /// not queued; a message for a live peer whose queue is full is counted as full.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn messages_for_an_offline_peer_are_counted_apart_from_a_full_queue() {
+        let kps = keys(4);
+        let set = set_of(&kps);
+        let net = DagNet::bind(kps[0].clone(), set, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let env = |to: Address| Envelope { to, msg: GossipMessage::Request(vec![]) };
+
+        net.shared.dispatch(vec![env(kps[1].address())]);
+        assert_eq!((net.dropped_offline(), net.dropped_full()), (1, 0));
+        assert!(net.shared.peers.lock().unwrap().is_empty(), "nothing is queued for an offline peer");
+
+        // a live peer whose queue holds its one message is full
+        let (tx, _rx) = mpsc::channel::<GossipMessage>(1);
+        tx.try_send(GossipMessage::Request(vec![])).unwrap();
+        net.shared.peers.lock().unwrap().insert(kps[1].address(), (99, tx));
+        net.shared.dispatch(vec![env(kps[1].address())]);
+        assert_eq!((net.dropped_offline(), net.dropped_full()), (1, 1));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -757,8 +880,14 @@ mod tests {
 
     /// Steps every node, saving its round, until each has reached `target`.
     async fn run_until(nets: &[DagNet], dirs: &[std::path::PathBuf], target: u64) {
+        run_until_within(nets, dirs, target, 30).await;
+    }
+
+    /// As [`run_until`], failing after `secs` seconds. Every vertex and certificate
+    /// is synced to disk, so a long run on a slow disk needs more time.
+    async fn run_until_within(nets: &[DagNet], dirs: &[std::path::PathBuf], target: u64, secs: u64) {
         let payload = Hash::digest(b"tip");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
             for (net, dir) in nets.iter().zip(dirs) {
                 let store = RoundStore::open(dir);
@@ -768,7 +897,13 @@ mod tests {
             if nets.iter().all(|n| n.next_round() >= target) {
                 return;
             }
-            assert!(Instant::now() < deadline, "rounds stalled before {target}");
+            if Instant::now() >= deadline {
+                let state: Vec<(u64, u64, usize)> = nets
+                    .iter()
+                    .map(|n| (n.next_round(), n.with_node(|g| g.dag().floor()), n.with_node(|g| g.dag().len())))
+                    .collect();
+                panic!("rounds stalled before {target}: (next_round, floor, held) per node = {state:?}");
+            }
         }
     }
 
@@ -788,6 +923,7 @@ mod tests {
             dirs.iter().all(|d| load_vertices(&d.join(VERTEX_LOG)).unwrap().len() >= 24)
         })
         .await;
+        let before: Vec<u64> = nets.iter().map(|n| n.with_node(|g| g.final_height())).collect();
         drop(nets);
 
         let nets = cluster_in(&dirs, &kps, &set).await;
@@ -796,6 +932,52 @@ mod tests {
         }
         run_until(&nets, &dirs, 9).await;
         assert!(nets.iter().all(|n| n.with_node(|g| g.dag().evidence().is_empty())));
+        // FINAL comes back from disk, it does not start again from 0
+        for (net, f) in nets.iter().zip(&before) {
+            assert!(net.with_node(|g| g.final_height()) >= *f, "FINAL went back after the restart");
+        }
+        for dir in &dirs {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Rounds older than the kept window are cut once they are ordered, and the
+    /// cluster keeps finalizing across a cold restart: a restarted validator
+    /// resumes from its snapshot, and all four agree on the checkpoint digests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn old_rounds_are_cut_and_a_restart_resumes_from_the_snapshot() {
+        let kps = keys(4);
+        let set = set_of(&kps);
+        let dirs: Vec<std::path::PathBuf> = (0..4).map(|i| scratch_dir(&format!("cut-{i}"))).collect();
+
+        let nets = cluster_in(&dirs, &kps, &set).await;
+        // the first cut needs KEEP_ROUNDS + CUT_EVERY rounds, so 70 rounds is enough
+        let cut_rounds = chain_core::gossip::KEEP_ROUNDS + 20;
+        run_until_within(&nets, &dirs, cut_rounds, 150).await;
+        wait_for("every node has a FINAL checkpoint", || nets.iter().all(|n| n.with_node(|g| g.final_height()) > 0)).await;
+        for (net, dir) in nets.iter().zip(&dirs) {
+            let held = net.with_node(|n| n.dag().len());
+            assert!(net.with_node(|n| n.dag().floor()) > 0, "old rounds were not cut");
+            assert!(held < 4 * cut_rounds as usize, "{held} vertices held after cutting");
+            // the log holds what memory holds, and the snapshot is on disk
+            assert_eq!(load_vertices(&dir.join(VERTEX_LOG)).unwrap().len(), held);
+            assert!(dir.join(SNAPSHOT_FILE).exists());
+        }
+        let final_before = nets[0].with_node(|g| g.final_height());
+        drop(nets);
+
+        let nets = cluster_in(&dirs, &kps, &set).await;
+        for net in &nets {
+            assert!(net.with_node(|n| n.final_height()) >= final_before, "FINAL restarted from 0");
+        }
+        run_until_within(&nets, &dirs, cut_rounds + 10, 150).await;
+        wait_for("all nodes agree on a FINAL past the restart", || {
+            let f: Vec<u64> = nets.iter().map(|n| n.with_node(|g| g.final_height())).collect();
+            f.iter().all(|x| *x == f[0]) && f[0] > final_before
+        })
+        .await;
+        let digests: Vec<Hash> = nets.iter().map(|n| n.with_node(|g| g.final_digest().unwrap())).collect();
+        assert!(digests.iter().all(|d| *d == digests[0]), "nodes disagree on the checkpoint digest");
         for dir in &dirs {
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -809,7 +991,7 @@ mod tests {
         let dir = scratch_dir("torn");
         let path = dir.join(VERTEX_LOG);
 
-        append_vertex(&path, &v).unwrap();
+        append_line(&path, &v).unwrap();
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"round\":").unwrap();
         assert_eq!(load_vertices(&path).unwrap(), vec![v.clone()]);
 

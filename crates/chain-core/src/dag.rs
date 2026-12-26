@@ -52,6 +52,8 @@ pub enum DagError {
     TooFewParents { got: usize, need: usize },
     #[error("equivocation: author already has a different vertex for this round")]
     Equivocation,
+    #[error("round {0} is below the pruned floor")]
+    Pruned(u64),
 }
 
 /// A vertex: one validator's proposal for one round.
@@ -130,11 +132,19 @@ pub struct Dag {
     /// round -> ids of vertices in that round.
     rounds: BTreeMap<u64, Vec<Hash>>,
     evidence: Vec<Equivocation>,
+    /// The ordered ids from position `base` on. Ids before `base` were cut away
+    /// after a checkpoint (see [`Dag::trim_ordered`]).
     ordered: Vec<Hash>,
+    /// Number of ordered ids before `ordered[0]`.
+    base: usize,
+    /// Ids of ordered vertices that are still held. Ordering never adds an id twice.
     ordered_set: BTreeSet<Hash>,
     /// Ids with an availability certificate (see `gossip`). Certification can
     /// arrive before the vertex, so this set is independent of `vertices`.
     certified: BTreeSet<Hash>,
+    /// Lowest round still held. Rounds below it were pruned once fully ordered.
+    /// Parents of a vertex in this round are not held, and that is accepted.
+    floor: u64,
 }
 
 impl Dag {
@@ -146,9 +156,92 @@ impl Dag {
             rounds: BTreeMap::new(),
             evidence: Vec::new(),
             ordered: Vec::new(),
+            base: 0,
             ordered_set: BTreeSet::new(),
             certified: BTreeSet::new(),
+            floor: 0,
         }
+    }
+
+    /// Lowest round still held.
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+
+    /// Highest round still held.
+    pub fn top_round(&self) -> Option<u64> {
+        self.rounds.keys().next_back().copied()
+    }
+
+    /// True when every vertex held for `round` is already ordered (also true for a round with none).
+    pub fn round_ordered(&self, round: u64) -> bool {
+        self.round_ids(round).iter().all(|id| self.ordered_set.contains(id))
+    }
+
+    /// Ids of ordered vertices that are still held.
+    pub fn ordered_held(&self) -> impl Iterator<Item = &Hash> {
+        self.ordered_set.iter()
+    }
+
+    /// Held vertices, parents before children (round order, then insertion order).
+    pub fn in_round_order(&self) -> impl Iterator<Item = &Vertex> {
+        self.rounds.values().flatten().filter_map(|id| self.vertices.get(id))
+    }
+
+    /// Total ordered ids so far, including those cut away after a checkpoint.
+    pub fn ordered_len(&self) -> usize {
+        self.base + self.ordered.len()
+    }
+
+    /// Number of ordered ids before the held tail.
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    /// The ordered id at global position `i`, which must be at or past `base`.
+    pub fn ordered_at(&self, i: usize) -> Hash {
+        self.ordered[i - self.base]
+    }
+
+    /// The held ordered ids from global position `i` on, which must be at or past `base`.
+    pub fn ordered_from(&self, i: usize) -> &[Hash] {
+        &self.ordered[i - self.base..]
+    }
+
+    /// Cuts the ordered ids before global position `upto`, so they are no longer held.
+    pub fn trim_ordered(&mut self, upto: usize) {
+        assert!(upto >= self.base && upto <= self.ordered_len(), "trim outside the ordered sequence");
+        self.ordered.drain(..upto - self.base);
+        self.base = upto;
+    }
+
+    /// Drops every held vertex of a round below `floor`, with its slots, certification
+    /// and ordered marks. Returns the removed ids. The caller must have ordered them
+    /// already and must first record what is needed to continue ordering.
+    pub fn prune_below(&mut self, floor: u64) -> Vec<Hash> {
+        let doomed: Vec<u64> = self.rounds.range(..floor).map(|(r, _)| *r).collect();
+        let mut removed = Vec::new();
+        for r in doomed {
+            for id in self.rounds.remove(&r).unwrap_or_default() {
+                self.vertices.remove(&id);
+                self.certified.remove(&id);
+                self.ordered_set.remove(&id);
+                removed.push(id);
+            }
+        }
+        self.slots.retain(|(r, _), _| *r >= floor);
+        self.floor = self.floor.max(floor);
+        removed
+    }
+
+    /// Sets the state of a restored DAG: the ordered tail that starts at `base`,
+    /// the floor, and the marks of the ordered ids still held. Call before vertices are restored.
+    pub fn restore_order(&mut self, base: usize, floor: u64, tail: Vec<Hash>, held_ordered: Vec<Hash>) {
+        self.base = base;
+        self.floor = floor;
+        self.ordered = tail;
+        self.ordered_set = held_ordered.into_iter().collect();
+        self.ordered_set.extend(self.ordered.iter().copied());
     }
 
     pub fn validators(&self) -> &ValidatorSet {
@@ -198,9 +291,12 @@ impl Dag {
         let mut out = BTreeSet::new();
         for ids in self.rounds.values() {
             for id in ids {
-                if self.certified.contains(id)
-                    && self.vertices[id].parents.iter().all(|p| out.contains(p))
-                {
+                let v = &self.vertices[id];
+                // a parent missing from the lowest held round was pruned after it was ordered
+                let parent_ok = |p: &Hash| {
+                    out.contains(p) || (v.round == self.floor && !self.vertices.contains_key(p))
+                };
+                if self.certified.contains(id) && v.parents.iter().all(parent_ok) {
                     out.insert(*id);
                 }
             }
@@ -212,7 +308,8 @@ impl Dag {
         &self.evidence
     }
 
-    /// The committed sequence so far, oldest first.
+    /// The committed sequence held, oldest first. Starts at [`Dag::base`]; without
+    /// trimming it is the whole sequence.
     pub fn ordered(&self) -> &[Hash] {
         &self.ordered
     }
@@ -240,6 +337,9 @@ impl Dag {
             self.evidence.push(Equivocation { round: v.round, author: v.author, kept, refused: id });
             return Err(DagError::Equivocation);
         }
+        if v.round < self.floor {
+            return Err(DagError::Pruned(v.round));
+        }
         if v.round == 0 {
             if !v.parents.is_empty() {
                 return Err(DagError::BadParentCount(0));
@@ -249,9 +349,12 @@ impl Dag {
                 return Err(DagError::BadParentCount(v.round));
             }
             for p in &v.parents {
-                let pv = self.vertices.get(p).ok_or(DagError::MissingParent(*p))?;
-                if pv.round + 1 != v.round {
-                    return Err(DagError::WrongParentRound(*p));
+                match self.vertices.get(p) {
+                    Some(pv) if pv.round + 1 != v.round => return Err(DagError::WrongParentRound(*p)),
+                    Some(_) => {}
+                    // the parents of the lowest held round were pruned once ordered
+                    None if v.round == self.floor => {}
+                    None => return Err(DagError::MissingParent(*p)),
                 }
             }
             let need = quorum(self.validators.len());

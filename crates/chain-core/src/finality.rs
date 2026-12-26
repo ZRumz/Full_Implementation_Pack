@@ -101,6 +101,11 @@ pub struct Finality {
     mine: BTreeMap<u64, Vote>,
     votes: BTreeMap<(u64, Hash), BTreeMap<Address, Vec<u8>>>,
     certs: BTreeMap<u64, Cert>,
+    /// Certificates accepted since the last [`Finality::take_fresh`], for storing.
+    fresh: Vec<Cert>,
+    /// Lowest height still held. Heights below it were pruned after a snapshot
+    /// and are neither signed nor accepted again.
+    floor: u64,
 }
 
 impl Finality {
@@ -112,9 +117,25 @@ impl Finality {
         self.set.as_ref().expect("Finality::new sets the validator set")
     }
 
+    /// Certificates accepted since the last call, oldest first. Certificates restored
+    /// at start are not included.
+    pub fn take_fresh(&mut self) -> Vec<Cert> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    /// Drops the signed digests, votes and certificates below `height`, and
+    /// refuses heights below it from now on. The certificate at `height` is kept.
+    pub fn prune_below(&mut self, height: u64) {
+        self.floor = self.floor.max(height);
+        self.signed.retain(|h, _| *h >= height);
+        self.mine.retain(|h, _| *h >= height);
+        self.votes.retain(|(h, _), _| *h >= height);
+        self.certs.retain(|h, _| *h >= height);
+    }
+
     /// Signs `(height, digest)`, unless this node already signed a digest at that height.
     pub fn sign(&mut self, kp: &Keypair, height: u64, digest: Hash) -> Option<Vote> {
-        if self.signed.contains_key(&height) {
+        if height < self.floor || self.signed.contains_key(&height) {
             return None;
         }
         self.signed.insert(height, digest);
@@ -131,7 +152,8 @@ impl Finality {
 
     /// Records a vote. Returns the certificate if this vote completes a quorum.
     pub fn add_vote(&mut self, vote: Vote) -> Option<Cert> {
-        if !self.set().contains(&vote.signer)
+        if vote.height < self.floor
+            || !self.set().contains(&vote.signer)
             || vote.signer.verify(&checkpoint_bytes(vote.height, &vote.digest), &vote.signature).is_err()
             || self.certs.contains_key(&vote.height)
         {
@@ -154,7 +176,20 @@ impl Finality {
 
     /// Accepts a certificate from a peer if it verifies. Returns true if it was new.
     pub fn add_cert(&mut self, cert: Cert) -> bool {
-        if self.certs.contains_key(&cert.height) || !cert.verify(self.set()) {
+        if !self.store_cert(cert.clone()) {
+            return false;
+        }
+        self.fresh.push(cert);
+        true
+    }
+
+    /// Puts back a certificate stored before a restart. It is not queued for storing again.
+    pub fn restore_cert(&mut self, cert: Cert) -> bool {
+        self.store_cert(cert)
+    }
+
+    fn store_cert(&mut self, cert: Cert) -> bool {
+        if cert.height < self.floor || self.certs.contains_key(&cert.height) || !cert.verify(self.set()) {
             return false;
         }
         self.certs.insert(cert.height, cert);

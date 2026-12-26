@@ -48,6 +48,17 @@ pub const RESEND_PER_TICK: usize = 32;
 /// transport's frame limit however far a node has fallen behind.
 pub const MAX_REQUEST: usize = 256;
 
+/// Rounds kept in memory and on disk behind the newest one. Rounds older than
+/// this are dropped once they are ordered and a checkpoint has become FINAL. A
+/// node that falls further behind than this cannot catch up from its peers'
+/// vertices; it needs a snapshot from a peer, which is not built yet.
+pub const KEEP_ROUNDS: u64 = 50;
+
+/// Rounds cut in one go. A snapshot is written only when at least this many
+/// rounds can be cut, so the disk is not rewritten on every checkpoint. The node
+/// therefore holds between `KEEP_ROUNDS` and `KEEP_ROUNDS + CUT_EVERY` rounds.
+pub const CUT_EVERY: u64 = 10;
+
 const ACK_DOMAIN: &[u8] = b"agentnet/dag/ack/v1";
 
 /// Bytes a validator signs to acknowledge storing a vertex.
@@ -100,6 +111,29 @@ pub struct Envelope {
     pub msg: Message,
 }
 
+/// A certificate as it is stored: a vertex certificate, or a checkpoint certificate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CertRecord {
+    Vertex(Certificate),
+    Checkpoint(CheckpointCert),
+}
+
+/// A FINAL checkpoint and what a node needs to continue from it without the
+/// vertices below `floor`: the ordered ids after the checkpoint, and the ids of
+/// ordered vertices still held.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Certificate of the checkpoint; its height is the number of ordered ids before `tail`.
+    pub cert: CheckpointCert,
+    /// Lowest round kept. Rounds below it are dropped.
+    pub floor: u64,
+    /// Ordered ids from the checkpoint height on, oldest first.
+    pub tail: Vec<Hash>,
+    /// Ids of ordered vertices in rounds at or above `floor`.
+    pub held_ordered: Vec<Hash>,
+}
+
 #[derive(Debug)]
 pub struct Node {
     kp: Keypair,
@@ -114,12 +148,17 @@ pub struct Node {
     /// How many ordered ids the checkpoint chain has absorbed, and its digest.
     chained: usize,
     acc: Hash,
-    /// Where the next checkpoint-certificate and vertex-certificate windows start.
+    /// Where the next checkpoint-certificate, vertex-certificate and own-vertex windows start.
     fin_cursor: usize,
     cert_cursor: usize,
+    vertex_cursor: usize,
     /// Vertices stored since the last `take_fresh`, in insertion order. A caller
     /// that keeps them on disk drains this after every call.
     fresh: Vec<Vertex>,
+    /// Vertex certificates accepted since the last `take_fresh_certs`.
+    fresh_certs: Vec<CertRecord>,
+    /// Checkpoint height of the last snapshot taken (0 before the first).
+    snapped: u64,
 }
 
 /// The next `RESEND_PER_TICK` items of `all`, starting where the last call stopped.
@@ -150,7 +189,10 @@ impl Node {
             acc: chain_start(),
             fin_cursor: 0,
             cert_cursor: 0,
+            vertex_cursor: 0,
             fresh: Vec::new(),
+            fresh_certs: Vec::new(),
+            snapped: 0,
         }
     }
 
@@ -159,15 +201,142 @@ impl Node {
         std::mem::take(&mut self.fresh)
     }
 
+    /// Returns the certificates accepted since the last call, vertex and checkpoint, and clears them.
+    pub fn take_fresh_certs(&mut self) -> Vec<CertRecord> {
+        let mut out = std::mem::take(&mut self.fresh_certs);
+        out.extend(self.fin.take_fresh().into_iter().map(CertRecord::Checkpoint));
+        out
+    }
+
+    /// Every vertex held, parents before children, for rewriting the vertex log.
+    pub fn held_vertices(&self) -> Vec<Vertex> {
+        self.dag.in_round_order().cloned().collect()
+    }
+
+    /// Every certificate held, for rewriting the certificate log.
+    pub fn held_certs(&self) -> Vec<CertRecord> {
+        let mut out: Vec<CertRecord> = self.certs.values().cloned().map(CertRecord::Vertex).collect();
+        out.extend(self.fin.certs().cloned().map(CertRecord::Checkpoint));
+        out
+    }
+
     /// Puts a vertex that this node stored before a restart back into the DAG.
-    /// Nothing is sent, acked or queued for storage again.
+    /// Nothing is sent, acked or queued for storage again. Returns `Ok(false)`
+    /// for a vertex below the pruned floor, which is not kept.
     pub fn restore(&mut self, v: Vertex) -> Result<bool, DagError> {
-        self.dag.insert(v)
+        if v.round < self.dag.floor() {
+            return Ok(false);
+        }
+        self.dag.insert(v).map(|_| true)
+    }
+
+    /// Puts back a certificate stored before a restart. A vertex certificate is
+    /// only kept when its vertex is held, since a certificate for an unknown
+    /// vertex would be requested on every tick. Returns true if it was kept.
+    pub fn restore_cert(&mut self, rec: CertRecord) -> bool {
+        match rec {
+            CertRecord::Vertex(c) => {
+                if !self.dag.contains(&c.vertex) || !c.verify(&self.set) {
+                    return false;
+                }
+                self.dag.certify(c.vertex);
+                self.certs.insert(c.vertex, c);
+                true
+            }
+            CertRecord::Checkpoint(c) => self.fin.restore_cert(c),
+        }
     }
 
     /// Highest height whose ordered prefix has a quorum certificate: FINAL.
     pub fn final_height(&self) -> u64 {
         self.fin.final_height()
+    }
+
+    /// The digest of the FINAL checkpoint, or `None` before the first one.
+    pub fn final_digest(&self) -> Option<Hash> {
+        // certificates come in height order, so the last one is the highest
+        self.fin.certs().last().map(|c| c.digest)
+    }
+
+    /// Total ordered ids so far, including those no longer held.
+    pub fn ordered_len(&self) -> usize {
+        self.dag.ordered_len()
+    }
+
+    /// Lowest round this node would keep if it took a snapshot now: rounds older
+    /// than [`KEEP_ROUNDS`] behind the newest one, and only while every vertex
+    /// of the round is ordered. Never goes down.
+    pub fn snapshot_floor(&self) -> u64 {
+        let floor = self.dag.floor();
+        let Some(top) = self.dag.top_round() else { return floor };
+        let target = top.saturating_sub(KEEP_ROUNDS);
+        let mut f = floor;
+        while f < target && self.dag.round_ordered(f) {
+            f += 1;
+        }
+        f
+    }
+
+    /// Builds the snapshot for the newest FINAL checkpoint, when that checkpoint is
+    /// newer than the last snapshot and at least [`CUT_EVERY`] rounds can be cut.
+    /// Does not change the node: call [`Node::apply_snapshot`] after the snapshot is stored.
+    pub fn plan_snapshot(&self) -> Option<Snapshot> {
+        let h = self.fin.final_height();
+        if h <= self.snapped {
+            return None;
+        }
+        let floor = self.snapshot_floor();
+        if floor < self.dag.floor() + CUT_EVERY {
+            return None;
+        }
+        let cert = self.fin.cert(h)?.clone();
+        let h_us = h as usize;
+        if h_us < self.dag.base() || h_us > self.dag.ordered_len() {
+            return None;
+        }
+        let tail = self.dag.ordered_from(h_us).to_vec();
+        let held_ordered: Vec<Hash> = self
+            .dag
+            .ordered_held()
+            .filter(|id| self.dag.get(id).is_some_and(|v| v.round >= floor))
+            .copied()
+            .collect();
+        Some(Snapshot { cert, floor, tail, held_ordered })
+    }
+
+    /// Cuts what a stored snapshot makes unnecessary: the ordered ids before its
+    /// checkpoint, the rounds below its floor with their certificates and acks,
+    /// and the checkpoint state below its height.
+    pub fn apply_snapshot(&mut self, s: &Snapshot) {
+        let h = s.cert.height as usize;
+        self.dag.trim_ordered(h);
+        let removed = self.dag.prune_below(s.floor);
+        for id in &removed {
+            self.certs.remove(id);
+            self.acks.remove(id);
+            self.buffer.remove(id);
+        }
+        self.buffer.retain(|_, v| v.round >= s.floor);
+        self.fin.prune_below(s.cert.height);
+        self.snapped = s.cert.height;
+    }
+
+    /// Continues from a stored snapshot. The checkpoint chain resumes at its height,
+    /// the ordered tail is held, and the rounds below the floor are not kept. Call
+    /// before any vertex or certificate is restored. Fails if the certificate does not verify.
+    pub fn restore_snapshot(&mut self, s: Snapshot) -> Result<(), String> {
+        if !s.cert.verify(&self.set) {
+            return Err(format!("the snapshot certificate at height {} does not verify", s.cert.height));
+        }
+        let h = s.cert.height;
+        let acc = s.cert.digest;
+        self.fin.prune_below(h);
+        self.fin.restore_cert(s.cert);
+        self.dag.restore_order(h as usize, s.floor, s.tail, s.held_ordered);
+        self.chained = h as usize;
+        self.acc = acc;
+        self.snapped = h;
+        Ok(())
     }
 
     /// Orders what can be ordered and signs a checkpoint each time the ordered
@@ -176,8 +345,8 @@ impl Node {
     fn checkpoint_step(&mut self) -> Vec<Envelope> {
         self.order();
         let mut out = Vec::new();
-        while self.chained < self.dag.ordered().len() {
-            let id = self.dag.ordered()[self.chained];
+        while self.chained < self.dag.ordered_len() {
+            let id = self.dag.ordered_at(self.chained);
             self.acc = chain_extend(&self.acc, &id);
             self.chained += 1;
             let h = self.chained as u64;
@@ -305,22 +474,29 @@ impl Node {
                 out.extend(self.broadcast(Message::Cert(c)));
             }
         }
-        // our own uncertified vertices are re-sent so that acks can come back
+        // our own uncertified vertices are re-sent in rotating windows, so that acks
+        // can come back; a tick costs the same however many are waiting
         let me = self.address();
-        let uncertified: Vec<Vertex> = self
+        let uncertified: Vec<Hash> = self
             .dag
             .vertices_of(me)
-            .filter(|v| !self.certs.contains_key(&v.id()))
-            .cloned()
+            .map(|v| v.id())
+            .filter(|id| !self.certs.contains_key(id))
             .collect();
-        for v in uncertified {
-            out.extend(self.broadcast(Message::Vertex(v)));
+        for id in next_window(&uncertified, &mut self.vertex_cursor) {
+            if let Some(v) = self.dag.get(&id).cloned() {
+                out.extend(self.broadcast(Message::Vertex(v)));
+            }
         }
         out
     }
 
     fn on_vertex(&mut self, from: Address, v: Vertex) -> Vec<Envelope> {
         let id = v.id();
+        if v.round < self.dag.floor() {
+            // pruned: the round is ordered and no longer kept
+            return Vec::new();
+        }
         if self.dag.contains(&id) {
             // duplicate: answer again, the sender may have lost our ack
             return self.ack_to(&v, id);
@@ -331,7 +507,12 @@ impl Node {
         if !self.set.contains(&v.author) || v.verify_signature().is_err() {
             return Vec::new();
         }
-        let missing: Vec<Hash> = v.parents.iter().copied().filter(|p| !self.dag.contains(p)).collect();
+        // parents of the lowest held round were pruned, so they are not waited for
+        let missing: Vec<Hash> = if v.round == self.dag.floor() {
+            Vec::new()
+        } else {
+            v.parents.iter().copied().filter(|p| !self.dag.contains(p)).collect()
+        };
         if !missing.is_empty() {
             if self.buffer.len() >= MAX_BUFFERED {
                 return Vec::new();
@@ -407,6 +588,7 @@ impl Node {
         signers.sort_by_key(|(a, _)| *a);
         let cert = Certificate { vertex: id, signers };
         self.certs.insert(id, cert.clone());
+        self.fresh_certs.push(CertRecord::Vertex(cert.clone()));
         self.broadcast(Message::Cert(cert))
     }
 
@@ -416,6 +598,7 @@ impl Node {
         }
         let known = self.dag.contains(&c.vertex);
         self.certs.insert(c.vertex, c.clone());
+        self.fresh_certs.push(CertRecord::Vertex(c.clone()));
         if known {
             Vec::new()
         } else {
@@ -758,5 +941,123 @@ mod tests {
             node.handle(kps[1].address(), Message::Vertex(v));
         }
         assert_eq!(node.buffered(), MAX_BUFFERED, "orphans beyond the bound are refused");
+    }
+
+    /// Own vertices without a certificate are re-sent a window at a time, so one tick
+    /// costs at most `RESEND_PER_TICK` per peer, and a few ticks reach all of them.
+    #[test]
+    fn own_uncertified_vertices_are_resent_in_bounded_windows() {
+        let kps = keys(4);
+        let set = set_of(&kps);
+        let me = kps[0].address();
+        let mut node = Node::new(Keypair::insecure_from_label("v0"), set);
+        let rounds = 100u64;
+        let mut prev: Vec<Hash> = Vec::new();
+        let mut mine: Vec<Hash> = Vec::new();
+        for r in 0..rounds {
+            let mut now = Vec::new();
+            for (i, kp) in kps.iter().enumerate() {
+                if i == 0 {
+                    // no acks ever come back, so none of these is certified
+                    node.propose(r, prev.clone(), payload(r, i)).unwrap();
+                    let id = node.dag().vertices_of(me).find(|v| v.round == r).unwrap().id();
+                    mine.push(id);
+                    now.push(id);
+                } else {
+                    let v = Vertex::sign(kp, r, prev.clone(), payload(r, i));
+                    now.push(v.id());
+                    node.handle(kp.address(), Message::Vertex(v));
+                }
+            }
+            prev = now;
+        }
+        let ticks = mine.len().div_ceil(RESEND_PER_TICK);
+        let mut seen = BTreeSet::new();
+        for _ in 0..ticks {
+            let out = node.tick();
+            let sent: Vec<Hash> = out
+                .iter()
+                .filter_map(|e| match &e.msg {
+                    Message::Vertex(v) if v.author == me => Some(v.id()),
+                    _ => None,
+                })
+                .collect();
+            assert!(sent.len() <= RESEND_PER_TICK * 3, "one tick sent {} own vertices", sent.len());
+            seen.extend(sent);
+        }
+        assert_eq!(seen.len(), mine.len(), "a few ticks reach every uncertified vertex");
+    }
+
+    /// Certificates and checkpoints are kept on disk and come back on restart,
+    /// without being queued for storage again.
+    #[test]
+    fn certificates_and_checkpoints_come_back_after_a_restart() {
+        let run = run(4, 5, 0, 7, Fault::None);
+        let original = &run.nodes[0];
+        assert!(original.final_height() > 0);
+        let mut back = Node::new(Keypair::insecure_from_label("v0"), set_of(&run.kps));
+        for v in original.held_vertices() {
+            assert!(back.restore(v).unwrap());
+        }
+        for rec in original.held_certs() {
+            assert!(back.restore_cert(rec));
+        }
+        assert_eq!(back.final_height(), original.final_height());
+        assert_eq!(back.final_digest(), original.final_digest());
+        for id in &run.ids {
+            assert!(back.certificate(id).is_some(), "a vertex certificate came back");
+        }
+        // no snapshot here, so the whole ordered sequence is rebuilt from the restored DAG
+        let rebuilt = back.order();
+        assert_eq!(back.dag().ordered(), original.dag().ordered());
+        assert_eq!(rebuilt.len(), original.dag().ordered().len());
+        assert!(back.take_fresh_certs().is_empty(), "restored certificates are not stored twice");
+        assert!(back.take_fresh().is_empty());
+    }
+
+    /// Cutting old rounds keeps the order, and a node restored from the snapshot
+    /// holds the same checkpoint and the same ordered length as the one that kept running.
+    #[test]
+    fn cutting_old_rounds_keeps_the_order_and_a_restore_resumes_from_the_snapshot() {
+        let rounds = KEEP_ROUNDS + 30;
+        let run = run(4, rounds, 0, 21, Fault::None);
+        let want_len = run.nodes[0].ordered_len();
+        let want_final = run.nodes[0].final_height();
+        assert!(want_final > 0);
+        let held_before = run.ids.len();
+        let mut nodes = run.nodes;
+        let mut snap0 = None;
+        for (i, nd) in nodes.iter_mut().enumerate() {
+            let snap = nd.plan_snapshot().expect("a FINAL checkpoint is ready to snapshot");
+            nd.apply_snapshot(&snap);
+            if i == 0 {
+                snap0 = Some(snap);
+            }
+            assert!(nd.dag().floor() > 0, "old rounds are cut");
+            assert!(nd.dag().len() < held_before, "fewer vertices are held after the cut");
+            assert_eq!(nd.ordered_len(), want_len, "cutting does not change the ordered length");
+            assert_eq!(nd.final_height(), want_final);
+            assert!(nd.plan_snapshot().is_none(), "the same checkpoint is not snapshotted twice");
+        }
+        let snap = snap0.unwrap();
+
+        // a snapshot whose certificate does not verify is refused
+        let mut forged = snap.clone();
+        forged.cert.digest = Hash::digest(b"forged");
+        assert!(Node::new(Keypair::insecure_from_label("v0"), set_of(&run.kps)).restore_snapshot(forged).is_err());
+
+        let mut back = Node::new(Keypair::insecure_from_label("v0"), set_of(&run.kps));
+        back.restore_snapshot(snap).unwrap();
+        for v in nodes[0].held_vertices() {
+            back.restore(v).unwrap();
+        }
+        for rec in nodes[0].held_certs() {
+            back.restore_cert(rec);
+        }
+        assert!(back.order().is_empty(), "nothing is ordered twice after the restore");
+        assert_eq!(back.ordered_len(), want_len);
+        assert_eq!(back.final_height(), want_final);
+        assert_eq!(back.final_digest(), nodes[0].final_digest());
+        assert_eq!(back.dag().ordered_from(back.dag().base()), nodes[0].dag().ordered_from(nodes[0].dag().base()));
     }
 }
