@@ -168,7 +168,7 @@ table{font-size:14px}dl.kv{grid-template-columns:minmax(0,1fr)}}
 <section id="v-consensus" aria-labelledby="t-cs" hidden>
   <div class="head"><h1 id="t-cs">Đồng thuận</h1>
     <p>Node trong repo chạy proof-of-authority theo slot: thời gian chia thành các slot dài bằng nhau, mỗi slot thuộc về một validator theo thứ tự. Validator vắng mặt chỉ để trống slot của mình, các validator khác vẫn tạo block ở slot của họ. Khi hai nhánh cùng tồn tại, node chọn nhánh dài hơn. Chuỗi đếm số slot mỗi validator lỡ liên tiếp, và việc thay validator đi qua phiếu bầu trên chuỗi.</p></div>
-  <div class="notice">DAG Narwhal/Bullshark và checkpoint PBFT (ARCH-BASELINE-002 mục 4) chưa có trong code, nên bảng không vẽ DAG hay pha PBFT. Block ở đây đã được node thực thi (COMMITTED cục bộ). Chưa có mức FINAL, nên không block nào được ghi là hoàn tất.</div>
+  <div class="notice">Chuỗi đang chạy trong cụm này (chain-core, chain-node) không có DAG Narwhal/Bullshark hay checkpoint PBFT (ARCH-BASELINE-002 mục 4). Mã của chúng nằm ở repo chính nhưng chưa được nối vào cụm, nên bảng không vẽ DAG hay pha PBFT. Block ở đây đã được node thực thi (COMMITTED cục bộ). Chưa có mức FINAL, nên không block nào được ghi là hoàn tất.</div>
   <div class="card" style="margin-bottom:16px"><div class="ch"><h2>Lịch slot theo block</h2><span class="mute" id="csNote"></span></div>
     <svg class="lanes" id="lanes" role="img" aria-label="Các block gần nhất theo validator đề xuất"></svg>
     <p class="mute" style="font-size:14px;margin-top:8px">Mỗi hàng là một validator, mỗi chấm là một block nó đề xuất. Vạch đỏ đánh dấu khoảng cách giữa hai block dài hơn 1,5 lần slot, thường là một slot bị bỏ lỡ.</p></div>
