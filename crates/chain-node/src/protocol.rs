@@ -78,8 +78,9 @@ pub struct NodeInfo {
     /// Address of the key this node produces blocks with, if it is a
     /// validator.
     pub validator: Option<Address>,
-    /// Remote addresses of the peers that completed the handshake.
-    pub peers: Vec<String>,
+    /// How many peers completed the handshake. Only the count: anyone may
+    /// ask before `hello`, and peer addresses are not theirs to read.
+    pub peer_count: u64,
     /// Highest height any peer has claimed.
     pub best_peer_height: u64,
     pub slot_ms: u64,
@@ -153,7 +154,7 @@ mod tests {
                     protocol_version: PROTOCOL_VERSION,
                     genesis: Hash::ZERO,
                     validator: Some(kp.address()),
-                    peers: vec!["127.0.0.1:7001".into()],
+                    peer_count: 1,
                     best_peer_height: 3,
                     slot_ms: 1_000,
                     started_ms: 42,

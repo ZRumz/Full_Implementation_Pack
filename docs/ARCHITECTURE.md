@@ -373,7 +373,7 @@ lớn hơn **4 MiB** bị từ chối trước khi đọc thân, và kết nối
 | `submitted` | `id` | Đã nhận; id của giao dịch hoặc phiếu. |
 | `rejected` | `reason` | Bị từ chối, kèm nội dung lỗi. |
 | `get_node_info` | — | Client: xin mô tả về node. |
-| `node_info` | `info` | Trả về `NodeInfo`: phiên bản giao thức, genesis, địa chỉ khóa validator (nếu có), danh sách peer, độ cao lớn nhất peer báo, `slot_ms`, thời điểm khởi động. Nó chỉ mô tả node này; không phần nào đi qua đồng thuận. |
+| `node_info` | `info` | Trả về `NodeInfo`: phiên bản giao thức, genesis, địa chỉ khóa validator (nếu có), số peer (không kèm địa chỉ của họ), độ cao lớn nhất peer báo, `slot_ms`, thời điểm khởi động. Nó chỉ mô tả node này; không phần nào đi qua đồng thuận. |
 
 Phiên bản giao thức hiện tại: `PROTOCOL_VERSION = 2`.
 
@@ -711,7 +711,7 @@ sequenceDiagram
 | Tầng | Vị trí | Nội dung |
 | --- | --- | --- |
 | Đơn vị Rust | `#[cfg(test)]` trong từng module | Chữ ký, hex, Merkle, quyền sở hữu slot, sổ cái, mempool và chọn phiếu, quản trị (đa số, hết hạn, luật phiếu, thi hành thất bại), nhập khối, slot bị bỏ qua, luật chọn nhánh và reorg, genesis, JSON metrics, khung giao thức. |
-| Mạng Rust | `crates/chain-node/tests/network.rs` | TCP thật trên localhost: 3 validator nối thành hàng thống nhất và node đến muộn đồng bộ được; khi một validator ngừng hoạt động chuỗi vẫn chạy và hai validator còn lại bỏ phiếu loại nó; hai validator bị chia cắt hội tụ sau khi kết nối; genesis khác bị từ chối; client đọc và gửi được trước `hello`, gossip trước `hello` bị từ chối; `get_node_info` và `get_blocks` trước `hello`; peer cho bằng tên máy; khởi động lại từ `--data-dir`, thư mục của chuỗi khác, tệp hỏng, validator khởi động lại từ đĩa rồi đuổi kịp, reorg ghi lại các khối đã lưu. |
+| Mạng Rust | `crates/chain-node/tests/network.rs` | TCP thật trên localhost: 3 validator nối thành hàng thống nhất và node đến muộn đồng bộ được; khi một validator ngừng hoạt động chuỗi vẫn chạy và hai validator còn lại bỏ phiếu loại nó; hai validator bị chia cắt hội tụ sau khi kết nối; genesis khác bị từ chối; client đọc và gửi được trước `hello`, gossip trước `hello` bị từ chối; `get_node_info` và `get_blocks` trước `hello`, câu trả lời không kèm địa chỉ peer; peer cho bằng tên máy; khởi động lại từ `--data-dir`, thư mục của chuỗi khác, tệp hỏng, validator khởi động lại từ đĩa rồi đuổi kịp, reorg ghi lại các khối đã lưu. |
 | Đơn vị Python | `tests/python/test_policy.py`, `test_agents.py`, `test_coordinator.py` | Luật `Policy`, hành vi tác tử, phân tích trả lời mô hình, coordinator chỉ chuyển tiếp hành động đã duyệt. |
 | Đầu-cuối Python | `test_integration.py` | Qua extension Rust: chuyển tiền, lỗi, nhập khối, reorg, bỏ phiếu đa số, adapter bỏ phiếu, toàn bộ mô phỏng. |
 | Mạng Python | `test_net.py` | `NodeClient` với node giả; hai tiến trình `agentnet-node` thật, trong đó tác tử Python của mỗi validator bỏ phiếu đưa một thay đổi phí vào hiệu lực. |

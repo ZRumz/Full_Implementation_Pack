@@ -69,7 +69,9 @@ class NodeInfo:
     protocol_version: int
     genesis: str
     validator: str | None
-    peers: tuple[str, ...]
+    #: How many peers completed the handshake; the node does not give
+    #: their addresses.
+    peer_count: int
     best_peer_height: int
     slot_ms: int
     started_ms: int
@@ -81,7 +83,7 @@ class NodeInfo:
             protocol_version=int(d["protocol_version"]),
             genesis=str(d["genesis"]),
             validator=None if validator is None else str(validator),
-            peers=tuple(str(p) for p in d["peers"]),
+            peer_count=int(d["peer_count"]),
             best_peer_height=int(d["best_peer_height"]),
             slot_ms=int(d["slot_ms"]),
             started_ms=int(d["started_ms"]),

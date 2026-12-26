@@ -377,7 +377,7 @@ connection is closed.
 | `submitted` | `id` | Accepted; the id of the transaction or vote. |
 | `rejected` | `reason` | Refused, with the error text. |
 | `get_node_info` | — | Client: ask for a description of the node. |
-| `node_info` | `info` | Returns `NodeInfo`: protocol version, genesis, validator key address (if any), peer list, highest height a peer claimed, `slot_ms`, start time. It describes this node only; nothing in it went through consensus. |
+| `node_info` | `info` | Returns `NodeInfo`: protocol version, genesis, validator key address (if any), number of peers (not their addresses), highest height a peer claimed, `slot_ms`, start time. It describes this node only; nothing in it went through consensus. |
 
 Current protocol version: `PROTOCOL_VERSION = 2`.
 
@@ -720,7 +720,7 @@ sequenceDiagram
 | Layer | Where | What |
 | --- | --- | --- |
 | Rust unit | `#[cfg(test)]` in each module | Signatures, hex, Merkle, slot ownership, ledger, mempool and vote selection, governance (majority, expiry, vote rules, failed enactment), block import, skipped slots, fork choice and reorg, genesis, metrics JSON, protocol framing. |
-| Rust network | `crates/chain-node/tests/network.rs` | Real TCP on localhost: 3 validators in a line agree and a late node syncs; with one validator offline the chain continues and the other two vote it out; two partitioned validators converge after connecting; a different genesis is refused; clients can read and submit before `hello`, gossip before `hello` is refused; `get_node_info` and `get_blocks` before `hello`; peers given by host name; a restart from `--data-dir`, a directory from another chain, a damaged file, a validator restarted from disk catching up, a reorg rewriting the stored blocks. |
+| Rust network | `crates/chain-node/tests/network.rs` | Real TCP on localhost: 3 validators in a line agree and a late node syncs; with one validator offline the chain continues and the other two vote it out; two partitioned validators converge after connecting; a different genesis is refused; clients can read and submit before `hello`, gossip before `hello` is refused; `get_node_info` and `get_blocks` before `hello`, with no peer addresses in the answer; peers given by host name; a restart from `--data-dir`, a directory from another chain, a damaged file, a validator restarted from disk catching up, a reorg rewriting the stored blocks. |
 | Python unit | `tests/python/test_policy.py`, `test_agents.py`, `test_coordinator.py` | `Policy` rules, agent behaviour, model reply parsing, the coordinator passes on only approved actions. |
 | Python end to end | `test_integration.py` | Through the Rust extension: transfers, errors, block import, reorg, majority votes, the voting adapter, the full simulation. |
 | Python network | `test_net.py` | `NodeClient` against a fake node; two real `agentnet-node` processes where Python agents on each validator vote a fee change into effect. |

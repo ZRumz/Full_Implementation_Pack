@@ -219,19 +219,12 @@ impl Shared {
     }
 
     fn info(&self) -> NodeInfo {
-        let mut peers: Vec<String> = self
-            .peers
-            .lock()
-            .unwrap()
-            .values()
-            .map(|p| p.addr.to_string())
-            .collect();
-        peers.sort();
+        let peer_count = self.peers.lock().unwrap().len() as u64;
         NodeInfo {
             protocol_version: PROTOCOL_VERSION,
             genesis: self.genesis,
             validator: self.validator,
-            peers,
+            peer_count,
             best_peer_height: self.best_peer_height.load(Ordering::Relaxed),
             slot_ms: self.slot_ms,
             started_ms: self.started_ms,

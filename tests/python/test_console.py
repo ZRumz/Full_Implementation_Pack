@@ -79,7 +79,7 @@ class FakeNode:
     validator: str | None
     up: bool = True
     genesis: str = GENESIS
-    peers: tuple[str, ...] = ("10.0.0.2:7000",)
+    peer_count: int = 1
     calls: list[str] = field(default_factory=list)
 
     def _check(self, what: str) -> None:
@@ -93,7 +93,7 @@ class FakeNode:
 
     def node_info(self) -> NodeInfo:
         self._check("info")
-        return NodeInfo(1, self.genesis, self.validator, self.peers, 0, 1000, NOW - 60_000)
+        return NodeInfo(1, self.genesis, self.validator, self.peer_count, 0, 1000, NOW - 60_000)
 
     def blocks(self, start: int, limit: int) -> list[dict[str, Any]]:
         self._check("blocks")
@@ -336,7 +336,7 @@ def test_live_node_read_requests() -> None:
             time.sleep(0.1)
         assert m is not None and m.height >= 3
         info = client.node_info()
-        assert info.validator == m.validators[0] and info.peers == () and info.slot_ms == 50
+        assert info.validator == m.validators[0] and info.peer_count == 0 and info.slot_ms == 50
         blocks = client.blocks(1, 3)
         assert [b["header"]["height"] for b in blocks] == [1, 2, 3]
         assert block_hash(client.blocks(m.height, 1)[0]["header"]) == m.tip_hash

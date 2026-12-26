@@ -219,8 +219,12 @@ async fn node_info_and_blocks_without_handshake() {
     ));
     match read_message(&mut s).await.unwrap() {
         Message::NodeInfo { info } => {
+            // a client that never said hello learns how many peers there
+            // are, not where they are
+            let json = serde_json::to_string(&info).unwrap();
+            assert!(!json.contains("127.0.0.1"), "{json}");
             assert_eq!(info.validator, Some(key(0).address()));
-            assert_eq!(info.peers.len(), 1);
+            assert_eq!(info.peer_count, 1);
             assert_eq!(info.slot_ms, SLOT_MS);
             assert_eq!(info.genesis, a.with_chain(|ch| ch.genesis_hash()));
         }

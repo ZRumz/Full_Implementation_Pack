@@ -198,7 +198,7 @@ def connection_report(collector: Collector) -> tuple[bool, str]:
         head = f"{n.target.name:<{width}}  {n.target.endpoint:<24}"
         if n.reachable and n.metrics is not None:
             role = "validator" if n.info and n.info.validator else "theo dõi"
-            peers = len(n.info.peers) if n.info else 0
+            peers = n.info.peer_count if n.info else 0
             lines.append(
                 f"OK    {head} #{n.metrics.height}, {role}, {peers} peer, {n.latency_ms} ms"
             )
@@ -546,7 +546,7 @@ class Collector:
                     )
             if len(self.nodes) > 1:
                 for n in live:
-                    if n.info is not None and not n.info.peers:
+                    if n.info is not None and not n.info.peer_count:
                         active[f"isolated:{n.target.name}"] = (
                             "no-peers",
                             2,
@@ -695,7 +695,7 @@ class Collector:
             "mempool_capacity": m.mempool_capacity if m else None,
             "fee_floor": m.fee_floor if m and n.reachable else None,
             "validator": info.validator if info else None,
-            "peers": list(info.peers) if info and n.reachable else [],
+            "peer_count": info.peer_count if info and n.reachable else None,
             "best_peer_height": info.best_peer_height if info and n.reachable else None,
             "started_ms": info.started_ms if info else None,
             "genesis_ok": info.genesis == self.genesis if info else None,
