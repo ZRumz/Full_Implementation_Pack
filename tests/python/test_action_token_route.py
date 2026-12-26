@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 import threading
 import urllib.error
 import urllib.request
@@ -118,3 +119,11 @@ def test_route_refuses_every_write() -> None:
             assert code == 405, method
     finally:
         gen.close()
+
+
+def test_corrupt_book_file_fails_loudly(tmp_path: pathlib.Path) -> None:
+    """A damaged file must stop startup; an empty book would hide the history."""
+    bad = tmp_path / "tokens.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        ActionTokenBook(path=bad)

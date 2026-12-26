@@ -16,7 +16,9 @@ import logging
 import os
 import sys
 import threading
+from pathlib import Path
 
+from agentnet.action_token import ActionTokenBook
 from agentnet.console.server import ConsoleServer, poll_forever
 from agentnet.console.state import (
     Approvals,
@@ -47,6 +49,13 @@ def main(argv: list[str] | None = None) -> int:
         "--approvals",
         default=os.environ.get("CONSOLE_APPROVALS", "2-of-3"),
         help="approver signatures an ActionToken would need; shown only, still an open decision",
+    )
+    p.add_argument(
+        "--action-tokens",
+        default=os.environ.get("CONSOLE_ACTION_TOKENS", ""),
+        metavar="FILE",
+        help="JSON file where the ActionToken book is kept (default: off). A corrupt file "
+        "stops the console at startup rather than starting with an empty book",
     )
     p.add_argument(
         "--check", action="store_true", help="read every node once, print the result and exit"
@@ -82,7 +91,8 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
     poller = threading.Thread(target=poll_forever, args=(collector, stop), daemon=True)
     poller.start()
-    server = ConsoleServer((host, int(port)), collector)
+    book = ActionTokenBook(path=Path(args.action_tokens)) if args.action_tokens else None
+    server = ConsoleServer((host, int(port)), collector, tokens=book)
     log.info("console on http://%s:%s (read-only)", host, port)
     try:
         server.serve_forever()
