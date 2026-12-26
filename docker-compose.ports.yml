@@ -1,0 +1,18 @@
+# Publish each node's port on the host's loopback address, so tools on the
+# host (a console started with python -m agentnet.console, NodeClient in a
+# notebook) can read the nodes:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ports.yml up --build -d
+#
+# node-0 -> 127.0.0.1:7000, node-1 -> 7001, node-2 -> 7002, follower -> 7003.
+# Ports stay on 127.0.0.1: the peer protocol has no authentication.
+
+services:
+  node-0:
+    ports: ["127.0.0.1:7000:7000"]
+  node-1:
+    ports: ["127.0.0.1:7001:7000"]
+  node-2:
+    ports: ["127.0.0.1:7002:7000"]
+  follower:
+    ports: ["127.0.0.1:7003:7000"]

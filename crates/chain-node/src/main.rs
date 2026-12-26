@@ -18,9 +18,10 @@ struct Args {
     /// Address to listen on for peers.
     #[arg(long, default_value = "127.0.0.1:7000")]
     listen: SocketAddr,
-    /// Peer to dial; repeat for several.
+    /// Peer to dial, as `ip:port` or `host:port` (for example a Docker
+    /// service name); repeat for several.
     #[arg(long = "peer")]
-    peers: Vec<SocketAddr>,
+    peers: Vec<String>,
     /// Comma-separated validator labels, in schedule order. Must be the same
     /// on every node.
     #[arg(long, value_delimiter = ',', default_value = "v0,v1,v2")]
@@ -37,6 +38,9 @@ struct Args {
     slot_ms: u64,
     #[arg(long, default_value_t = 1)]
     fee_floor: u64,
+    /// Keep blocks in this directory so a restart resumes from them.
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
     /// Seconds between metrics log lines; 0 turns them off.
     #[arg(long, default_value_t = 10)]
     metrics_every: u64,
@@ -75,8 +79,9 @@ async fn main() -> anyhow::Result<()> {
     genesis.slot_ms = args.slot_ms;
 
     let mut cfg = NodeConfig::new(args.listen, genesis);
-    cfg.peers = args.peers;
+    cfg.peer_hosts = args.peers;
     cfg.validator = args.key.as_deref().map(Keypair::insecure_from_label);
+    cfg.data_dir = args.data_dir;
     let node = Node::start(cfg).await?;
 
     if args.metrics_every > 0 {
@@ -95,11 +100,28 @@ async fn main() -> anyhow::Result<()> {
                         "status"
                     );
                 }
-                _ = tokio::signal::ctrl_c() => break,
+                _ = shutdown_signal() => break,
             }
         }
     } else {
-        tokio::signal::ctrl_c().await?;
+        shutdown_signal().await;
     }
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM where there is one (what `docker stop` sends), so a
+/// container stops at once instead of being killed after a timeout.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

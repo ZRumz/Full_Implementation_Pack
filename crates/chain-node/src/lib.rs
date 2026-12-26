@@ -6,12 +6,17 @@
 //! each other at once. After that, peers gossip new transactions and blocks
 //! and fetch missing blocks with `GetBlocks`.
 //!
+//! Read-only requests (`GetMetrics`, `GetNodeInfo` and `GetBlocks`) are
+//! answered before `Hello` too, so monitoring tools such as the operator
+//! console can read a node without joining the network as a peer.
+//!
 //! The node trusts no peer: every block goes through
 //! [`chain_core::Chain::import_block`], the same checks a locally produced
 //! block passes.
 
 pub mod node;
 pub mod protocol;
+pub mod store;
 
 pub use node::{Node, NodeConfig};
-pub use protocol::{Message, PROTOCOL_VERSION};
+pub use protocol::{Message, NodeInfo, PROTOCOL_VERSION};

@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bảng vận hành agentnet</title>
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#e7e4df,#171513);--panel:light-dark(#fff,#211e1b);--soft:light-dark(#f3f1ed,#2a2622);
+--ink:light-dark(#141210,#ece8e2);--mute:light-dark(#5c5751,#a8a197);--line:light-dark(#d4cfc7,#3a342f);
+--acc:light-dark(#c8371e,#ef6a4d);--accs:light-dark(#fbe7e2,#3a211b);
+--ok:light-dark(#1d6b58,#5cc0a4);--oks:light-dark(#e1f0eb,#1c2f29);--warn:light-dark(#9a5a00,#e3a74c);--warns:light-dark(#f8ecd8,#33281a);
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+h1,h2,h3{margin:0;font-weight:700;line-height:1.1}
+h1{font-size:clamp(26px,3.2vw,40px);line-height:1.08}
+h2{font-size:21px}h3{font-size:17px}
+p{margin:0}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.mono,code{font-family:var(--mono);font-size:14px}
+code{overflow-wrap:anywhere}
+.scroll{overflow-x:auto}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.mute{color:var(--mute)}
+.top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px max(16px,2vw);background:var(--ink);color:var(--bg)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;margin-right:auto}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:99px;border:1px solid color-mix(in srgb,var(--bg) 30%,transparent);font-size:14px;white-space:nowrap}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);flex:none}
+.dot.w{background:var(--warn)}.dot.c{background:var(--acc)}
+.tb{min-height:44px;padding:0 14px;border-radius:10px;border:1px solid color-mix(in srgb,var(--bg) 35%,transparent);background:transparent;color:var(--bg);display:inline-flex;align-items:center;gap:8px;font-size:15px}
+.tb:hover{background:color-mix(in srgb,var(--bg) 12%,transparent)}
+.shell{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:calc(100% - 64px)}
+nav.side{border-right:1px solid var(--line);padding:16px 10px;position:sticky;top:64px;align-self:start;height:calc(100vh - 64px);overflow:auto}
+nav.side a{display:flex;align-items:center;gap:12px;min-height:44px;padding:0 12px;border-radius:10px;color:var(--ink);text-decoration:none;font-weight:500}
+nav.side a:hover{background:var(--soft)}
+nav.side a[aria-current=page]{background:var(--ink);color:var(--bg)}
+nav.side a .n{margin-left:auto;font-size:13px;font-weight:700;background:var(--acc);color:#fff;border-radius:99px;padding:1px 8px}
+nav.side a .n:empty{display:none}
+nav.side .grp{font-size:13px;color:var(--mute);padding:14px 12px 4px}
+main{padding:clamp(16px,2.4vw,32px) max(16px,2.4vw) 48px;max-width:1320px;width:100%}
+section[hidden]{display:none}
+.head{display:flex;flex-wrap:wrap;align-items:end;gap:12px 24px;margin-bottom:20px}
+.head p{color:var(--mute);max-width:75ch}
+.grid{display:grid;gap:16px}
+.g2{grid-template-columns:minmax(0,1.4fr) minmax(0,1fr)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+.card>h2,.card>h3{margin-bottom:12px}
+.ch{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.ch h2,.ch h3{margin-right:auto}
+.banner{border:1px solid var(--acc);background:var(--accs);color:var(--ink);border-radius:12px;padding:12px 16px;margin-bottom:16px;font-weight:500}
+.notice{border-left:4px solid var(--warn);background:var(--warns);border-radius:10px;padding:12px 16px;margin-bottom:16px;font-size:15px}
+.ro{display:grid;grid-template-columns:minmax(0,1.6fr) repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:16px}
+.ro>div{background:var(--panel);padding:14px 16px}
+.ro .k{font-size:14px;color:var(--mute)}
+.ro .v{font-size:28px;font-weight:700;line-height:1.15;font-variant-numeric:tabular-nums}
+.ro .big .v{font-size:clamp(34px,4vw,52px)}
+.ro .d{font-size:14px;color:var(--mute)}
+.ro .bad .v{color:var(--acc)}
+svg text{font-family:system-ui,sans-serif}
+.lanes{width:100%;display:block}
+.chart{width:100%;height:120px;display:block}
+.bars{display:grid;gap:10px}
+.bar{display:grid;grid-template-columns:minmax(0,150px) minmax(0,1fr) 64px;gap:10px;align-items:center;font-size:15px}
+.bar .t{height:12px;background:var(--soft);border-radius:99px;overflow:hidden;position:relative}
+.bar .t i{display:block;height:100%;background:var(--ink);border-radius:99px}
+.bar .t::before,.bar .t::after{content:"";position:absolute;top:0;bottom:0;border-left:2px dashed var(--warn)}
+.bar .t::before{left:70%}.bar .t::after{left:90%;border-color:var(--acc)}
+.bar.hot .t i{background:var(--acc)}
+.bar.hot b{color:var(--acc)}
+.bar b{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
+.tag{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;padding:2px 9px;border-radius:99px;background:var(--soft);white-space:nowrap}
+.tag.ok{background:var(--oks);color:var(--ok)}.tag.w{background:var(--warns);color:var(--warn)}.tag.c{background:var(--accs);color:var(--acc)}.tag.k{background:var(--ink);color:var(--bg)}
+.btn{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:8px;color:var(--ink);text-decoration:none}
+.btn:hover{border-color:var(--ink)}
+.btn.pri{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{min-height:40px;padding:0 14px;border-radius:99px;border:1px solid var(--line);background:var(--panel);font-weight:500}
+.chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+input[type=search]{font-size:16px;min-height:44px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel);width:100%}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th{text-align:left;font-weight:600;color:var(--mute);font-size:14px;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:10px;border-bottom:1px solid var(--line);vertical-align:middle}
+tbody tr:last-child td{border-bottom:0}
+tr.click{cursor:pointer}tr.click:hover td{background:var(--soft)}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.mini{height:8px;width:80px;background:var(--soft);border-radius:99px;overflow:hidden;display:inline-block;vertical-align:middle}
+.mini i{display:block;height:100%;background:var(--ink)}
+.prop{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:18px;display:grid;gap:12px}
+.prop.hi{border-color:var(--acc);box-shadow:inset 4px 0 0 var(--acc)}
+.prop .meta{display:flex;flex-wrap:wrap;gap:8px 16px;font-size:14px;color:var(--mute)}
+.checks{display:grid;gap:6px;margin:0;padding:0;list-style:none;font-size:15px}
+.checks li{display:flex;gap:8px;align-items:flex-start}
+.checks svg{flex:none;margin-top:3px}
+.impact{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.impact div{background:var(--soft);border-radius:10px;padding:8px 12px}
+.impact .k{font-size:13px;color:var(--mute)}
+.impact .v{font-weight:700;font-variant-numeric:tabular-nums}
+.acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.list{display:grid;gap:0;margin:0;padding:0;list-style:none}
+.list li{display:flex;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.list li:last-child{border-bottom:0}
+.list .grow{flex:1 1 220px}
+.tl{list-style:none;margin:0;padding:0 0 0 18px;border-left:2px solid var(--line);display:grid;gap:14px}
+.tl li{position:relative}
+.tl li::before{content:"";position:absolute;left:-25px;top:6px;width:12px;height:12px;border-radius:50%;background:var(--panel);border:2px solid var(--ink)}
+.tl time{font-size:14px;color:var(--mute);display:block}
+dialog{border:0;border-radius:16px;padding:0;background:var(--panel);color:var(--ink);width:min(760px,calc(100% - 24px));max-height:calc(100% - 48px)}
+dialog::backdrop{background:rgb(10 8 6 / .55)}
+.dh{display:flex;align-items:center;gap:12px;padding:16px 18px;border-bottom:1px solid var(--line)}
+.dh h2{margin-right:auto;font-size:20px}
+.db{padding:18px;display:grid;gap:14px}
+.x{width:44px;height:44px;border-radius:10px;border:1px solid var(--line);background:transparent;font-size:22px;line-height:1}
+dl.kv{display:grid;grid-template-columns:minmax(0,160px) minmax(0,1fr);gap:8px 12px;margin:0}
+dl.kv dt{color:var(--mute);font-size:14px}
+dl.kv dd{margin:0}
+.lnk{background:none;border:0;padding:4px 0;min-height:32px;font-weight:700;text-align:left;cursor:pointer}.lnk[aria-pressed=true]{text-decoration:underline;text-underline-offset:4px}
+.note{font-size:14px;color:var(--mute);margin-top:24px}
+.empty{padding:24px;text-align:center;color:var(--mute)}
+@media(max-width:1100px){.ro{grid-template-columns:repeat(2,minmax(0,1fr))}.ro .big{grid-column:1/-1}}
+@media(max-width:900px){.top{position:static}.shell{grid-template-columns:minmax(0,1fr)}
+nav.side{position:sticky;top:0;height:auto;display:flex;gap:6px;overflow-x:auto;border-right:0;border-bottom:1px solid var(--line);padding:8px 12px;background:var(--bg);z-index:10}
+nav.side .grp{display:none}nav.side a{flex:none;white-space:nowrap}
+.g2{grid-template-columns:minmax(0,1fr)}.top .hide-s{display:none}}
+@media(max-width:600px){.impact{grid-template-columns:minmax(0,1fr)}.bar{grid-template-columns:minmax(0,110px) minmax(0,1fr) 56px}
+table{font-size:14px}dl.kv{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><circle cx="5" cy="6" r="3" fill="currentColor"/><circle cx="5" cy="20" r="3" fill="currentColor"/><circle cx="21" cy="13" r="4" fill="#ef6a4d"/><path d="M7.5 7.5 17.5 12M7.5 18.5l10-4.5" stroke="currentColor" stroke-width="2"/></svg>
+    <span>Vận hành mạng <span class="hide-s" style="opacity:.7">agentnet</span></span>
+  </div>
+  <span class="pill" id="hNet"><span class="dot" id="hDot"></span><span id="hNetT">Đang kết nối…</span></span>
+  <span class="pill hide-s mono" id="hH">#–</span>
+  <span class="pill hide-s" id="hUpd">–</span>
+  <button class="tb" id="bPause" aria-pressed="false" title="Tạm dừng cập nhật (P)"><span id="bPauseT">Tạm dừng</span></button>
+</header>
+
+<div class="shell">
+<nav class="side" aria-label="Khu vực" id="nav"></nav>
+<main id="main" tabindex="-1">
+<div class="banner" id="apiErr" hidden></div>
+
+<section id="v-overview" aria-labelledby="t-ov">
+  <div class="head"><h1 id="t-ov">Đang đọc mạng…</h1><p id="ovSub"></p></div>
+  <div class="ro" id="ovRo"></div>
+  <div class="grid g2">
+    <div class="card">
+      <div class="ch"><h2>Chờ bạn quyết định</h2><a class="btn" href="#agents">Mở hàng đợi</a></div>
+      <ul class="list" id="ovQ"></ul>
+    </div>
+    <div class="grid">
+      <div class="card"><div class="ch"><h2>Chiều cao theo thời gian</h2><span class="mute" id="rateNow"></span></div>
+        <svg class="chart" id="hC" role="img" aria-label="Chiều cao chuỗi trong các lần đọc gần nhất"></svg></div>
+      <div class="card"><div class="ch"><h2>Sự cố đang mở</h2><a class="btn" href="#incidents">Xem tất cả</a></div>
+        <ul class="list" id="ovInc"></ul></div>
+    </div>
+  </div>
+</section>
+
+<section id="v-consensus" aria-labelledby="t-cs" hidden>
+  <div class="head"><h1 id="t-cs">Đồng thuận</h1>
+    <p>Node trong repo chạy proof-of-authority theo slot: thời gian chia thành các slot dài bằng nhau, mỗi slot thuộc về một validator theo thứ tự. Validator vắng mặt chỉ để trống slot của mình, các validator khác vẫn tạo block ở slot của họ. Khi hai nhánh cùng tồn tại, node chọn nhánh dài hơn. Chuỗi đếm số slot mỗi validator lỡ liên tiếp, và việc thay validator đi qua phiếu bầu trên chuỗi.</p></div>
+  <div class="notice">DAG Narwhal/Bullshark và checkpoint PBFT (ARCH-BASELINE-002 mục 4) chưa có trong code, nên bảng không vẽ DAG hay pha PBFT. Block ở đây đã được node thực thi (COMMITTED cục bộ). Chưa có mức FINAL, nên không block nào được ghi là hoàn tất.</div>
+  <div class="card" style="margin-bottom:16px"><div class="ch"><h2>Lịch slot theo block</h2><span class="mute" id="csNote"></span></div>
+    <svg class="lanes" id="lanes" role="img" aria-label="Các block gần nhất theo validator đề xuất"></svg>
+    <p class="mute" style="font-size:14px;margin-top:8px">Mỗi hàng là một validator, mỗi chấm là một block nó đề xuất. Vạch đỏ đánh dấu khoảng cách giữa hai block dài hơn 1,5 lần slot, thường là một slot bị bỏ lỡ.</p></div>
+  <div class="card"><div class="ch"><h2>Đỉnh chuỗi trên từng node</h2></div>
+    <div class="scroll"><table><thead><tr><th>Node</th><th class="num">Chiều cao</th><th>Hash đỉnh</th><th class="num">Chậm</th><th>Khớp node tham chiếu</th></tr></thead><tbody id="tipT"></tbody></table></div></div>
+</section>
+
+<section id="v-agents" aria-labelledby="t-ag" hidden>
+  <div class="head"><h1 id="t-ag">AI agent và phê duyệt</h1>
+    <p>Agent chạy ở chế độ tư vấn: chúng đọc số liệu node và đề xuất, chính sách cố định duyệt từng đề xuất, rồi đề xuất chờ người duyệt. Console không giữ khóa và không có đường ghi tới node.</p></div>
+  <div class="chips" style="margin-bottom:16px" id="agRules"></div>
+  <div class="ch"><div class="chips" role="group" aria-label="Lọc đề xuất" id="agF"></div></div>
+  <div class="grid" id="props" style="margin-bottom:24px"></div>
+  <div class="grid g2">
+    <div class="grid">
+      <div class="card"><h2>Các agent</h2><div class="scroll"><table><thead><tr><th>Agent</th><th>Tham số</th><th class="num">Đề xuất</th><th class="num">Bị chặn</th></tr></thead><tbody id="agT"></tbody></table></div></div>
+      <div class="card"><h2>Giới hạn của chính sách</h2><dl class="kv" id="polT"></dl></div>
+    </div>
+    <div class="card"><h2>Nhật ký kiểm toán</h2><ul class="tl" id="audit"></ul></div>
+  </div>
+</section>
+
+<section id="v-incidents" aria-labelledby="t-in" hidden>
+  <div class="head"><h1 id="t-in">Sự cố</h1><p>Mỗi sự cố gắn với bộ phát hiện đã mở nó. Sự cố tự đóng khi điều kiện không còn.</p></div>
+  <div class="grid g2"><div class="card"><ul class="list" id="incL"></ul></div><div class="card" id="incD"></div></div>
+</section>
+
+<section id="v-explorer" aria-labelledby="t-ex" hidden>
+  <div class="head"><h1 id="t-ex">Tra cứu block</h1><p>Đọc trực tiếp từ node tham chiếu. Tìm theo chiều cao, theo đầu hash trong các block gần đây, hoặc theo tên node đề xuất.</p></div>
+  <div class="card">
+    <div class="ch" style="gap:12px"><div style="flex:1 1 280px"><label for="q" class="sr">Tìm block</label><input type="search" id="q" placeholder="Chiều cao, đầu hash hoặc node-1  ( / )"></div>
+      <button class="btn" id="bTop">Về block mới nhất</button></div>
+    <div class="scroll"><table><thead><tr><th>Chiều cao</th><th>Hash</th><th class="num">Giao dịch</th><th class="num">Phí</th><th>Đề xuất bởi</th><th>Thời điểm (đồng hồ node)</th><th>Mức</th></tr></thead><tbody id="blkT"></tbody></table></div>
+    <div class="ch" style="margin:14px 0 0"><span class="mute" id="pgI"></span><span style="margin-left:auto" class="acts"><button class="btn" id="pgN">Mới hơn</button><button class="btn" id="pgP">Cũ hơn</button></span></div>
+  </div>
+</section>
+
+<section id="v-validators" aria-labelledby="t-va" hidden>
+  <div class="head"><h1 id="t-va">Validator</h1><p id="vaSub"></p></div>
+  <div class="card"><div class="scroll"><table><thead><tr><th>Slot</th><th>Validator</th><th>Node giữ khóa</th><th>Trạng thái</th><th class="num">Block đã tạo</th><th>Tỉ lệ</th><th>Block gần nhất</th></tr></thead><tbody id="vaT"></tbody></table></div></div>
+</section>
+
+<section id="v-infra" aria-labelledby="t-if" hidden>
+  <div class="head"><h1 id="t-if">Hạ tầng</h1><p>Các node console đang đọc (trong Docker là các service node-*), lớp hệ thống trong repo và mức dùng mempool có cảnh báo ở 70% và 90%.</p></div>
+  <div class="card" style="margin-bottom:16px"><h2>Node</h2><div class="scroll"><table><thead><tr><th>Node</th><th>Địa chỉ</th><th>Trạng thái</th><th class="num">Đọc mất</th><th class="num">Chiều cao</th><th>Vai trò</th><th>Peer</th><th>Khởi động</th></tr></thead><tbody id="nodeT"></tbody></table></div></div>
+  <div class="grid g2">
+    <div class="card"><h2>Các lớp trong repo</h2><ul class="list" id="layers"></ul></div>
+    <div class="card"><div class="ch"><h2>Mempool</h2><span class="mute">% so với trần</span></div><div class="bars" id="caps"></div></div>
+  </div>
+</section>
+
+<p class="note" id="foot">Console chỉ đọc. Số liệu đến từ các node qua get_metrics, get_node_info và get_blocks. Phím tắt: G rồi O/C/A/I/E/V/H để chuyển khu vực, / tìm block, P tạm dừng.</p>
+</main>
+</div>
+
+<dialog id="dlg"><div class="dh"><h2 id="dlgT"></h2><button class="x" id="dlgX" aria-label="Đóng">×</button></div><div class="db" id="dlgB"></div></dialog>
+<div id="live" class="sr" aria-live="polite"></div>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=n=>n==null?'–':Math.round(n).toLocaleString('vi-VN');
+const short=h=>h?String(h).slice(0,10)+'…':'–';
+const clock=t=>t?new Date(t).toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'–';
+const stamp=t=>t?new Date(t).toLocaleString('vi-VN'):'–';
+const dur=ms=>{if(ms==null)return'–';const s=Math.max(0,Math.round(ms/1000));return s<60?s+' giây':s<3600?Math.floor(s/60)+' phút '+(s%60)+' giây':Math.floor(s/3600)+' giờ '+Math.floor(s%3600/60)+' phút'};
+const ago=(t,now)=>t?dur(now-t)+' trước':'–';
+const ICON={
+ ok:'<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="var(--ok)"/><path d="m4.5 8.2 2.3 2.3 4.7-4.8" stroke="#fff" stroke-width="2" fill="none"/></svg>',
+ no:'<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="var(--acc)"/><path d="m5 5 6 6M11 5l-6 6" stroke="#fff" stroke-width="2"/></svg>'};
+const NAV=[['overview','Tổng quan','o','M3 3h6v6H3zM11 3h6v6h-6zM3 11h6v6H3zM11 11h6v6h-6z'],['consensus','Đồng thuận','c','M4 5h4v4H4zM12 11h4v4h-4zM8 7h2a2 2 0 0 1 2 2v4'],['agents','AI agent','a','M10 2v3M5 7h10v9H5zM8 11h.01M12 11h.01M8 14h4'],['incidents','Sự cố','i','M10 3 2 17h16zM10 8v4M10 14v.5'],['explorer','Tra cứu block','e','M9 4a5 5 0 1 0 0 10A5 5 0 0 0 9 4zM13 13l4 4'],['validators','Validator','v','M10 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM4 17c0-3 3-5 6-5s6 2 6 5'],['infra','Hạ tầng','h','M3 4h14v5H3zM3 11h14v5H3zM6 6.5h.01M6 13.5h.01']];
+const UI={view:'overview',paused:false,filter:'all',incSel:null,before:null,q:'',page:null};
+let D=null,lastOk=0;
+
+/* ---------- data ---------- */
+async function getJSON(u){const r=await fetch(u,{cache:'no-store'});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j}
+async function refresh(){
+  if(UI.paused)return;
+  try{D=await getJSON('api/v1/state');lastOk=Date.now();$('apiErr').hidden=true;render()}
+  catch(e){$('apiErr').hidden=false;$('apiErr').textContent='Không đọc được API của console: '+e.message+'. Dữ liệu bên dưới là lần đọc lúc '+clock(lastOk)+'.'}
+}
+const lbl=a=>{if(!a)return'–';const v=D&&D.validators.find(x=>x.address===a);return v&&v.label?v.label:short(a)};
+const N=()=>D.network;
+
+/* ---------- nav ---------- */
+function drawNav(){
+  const pend=D?D.proposals.filter(p=>p.state==='awaiting-approval').length:0,openI=D?D.incidents.filter(x=>x.status!=='resolved').length:0;
+  const badge={agents:pend||'',incidents:openI||''};
+  $('nav').innerHTML=NAV.map(([k,l,,d],i)=>(i===0?'<div class="grp">Giám sát</div>':i===2?'<div class="grp">Quyết định</div>':i===4?'<div class="grp">Dữ liệu</div>':'')+
+   `<a href="#${k}" ${UI.view===k?'aria-current="page"':''}><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="${d}" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linejoin="round"/></svg>${l}<span class="n">${badge[k]??''}</span></a>`).join('');
+}
+function go(v){if(!NAV.some(n=>n[0]===v))v='overview';UI.view=v;
+  for(const n of NAV)$('v-'+n[0]).hidden=n[0]!==v;
+  if(location.hash.slice(1)!==v)history.replaceState(null,'','#'+v);
+  drawNav();if(D)render();if(v==='explorer')loadBlocks();window.scrollTo(0,0)}
+addEventListener('hashchange',()=>go(location.hash.slice(1)));
+
+/* ---------- header ---------- */
+function header(){
+  const n=N(),stall=D.incidents.some(i=>i.status!=='resolved'&&i.detector==='chain-stall'),sev1=D.incidents.some(i=>i.status!=='resolved'&&i.severity===1);
+  $('hH').textContent='#'+fmt(n.height);
+  $('hUpd').textContent='Đọc lúc '+clock(D.now_ms);
+  const down=!n.reference;
+  $('hDot').className='dot'+(down||stall?' c':sev1||n.nodes_reachable<n.nodes_total?' w':'');
+  $('hNetT').textContent=down?'Không đọc được node nào':stall?'Chuỗi đang dừng':n.nodes_reachable<n.nodes_total?`${n.nodes_reachable}/${n.nodes_total} node trả lời`:'Mạng đang chạy';
+}
+
+/* ---------- views ---------- */
+function vOverview(){
+  const n=N(),pend=D.proposals.filter(p=>p.state==='awaiting-approval'),open=D.incidents.filter(i=>i.status!=='resolved');
+  const stall=open.find(i=>i.detector==='chain-stall');
+  $('t-ov').textContent=!n.reference?'Không đọc được node nào':stall?'Chuỗi đang dừng':pend.length?`Mạng đang chạy, ${pend.length} đề xuất AI chờ người duyệt`:'Mạng đang chạy, không có việc chờ';
+  $('ovSub').textContent=n.reference?`Đọc ${n.nodes_reachable} trên ${n.nodes_total} node, tham chiếu theo ${n.reference}. Đồng thuận hiện tại là PoA theo slot với ${n.validators.length} validator; validator vắng mặt chỉ để trống slot của mình, chuỗi vẫn chạy.`:'Bảng đang thử đọc: '+D.nodes.map(x=>x.name+' ('+x.endpoint+'): '+(x.error||'chưa có kết quả')).join('; ')+'. Xem docs/DOCKER_DESKTOP.md.';
+  const slow=n.tip_age_ms!=null&&n.slot_ms&&n.tip_age_ms>Math.max(5*n.slot_ms,10000);
+  const mp=n.mempool_capacity?n.mempool_size/n.mempool_capacity:0;
+  $('ovRo').innerHTML=[
+   ['big','Chiều cao','#'+fmt(n.height),`COMMITTED trên ${esc(n.reference||'–')} · chưa có FINAL`],
+   [slow?'bad':'','Block mới nhất',n.tip_age_ms==null?'–':dur(n.tip_age_ms)+' trước',`slot ${fmt(n.slot_ms)} ms · ${n.blocks_per_min??'–'} block/phút`],
+   [n.nodes_reachable<n.nodes_total?'bad':'','Node trả lời',`${n.nodes_reachable} / ${n.nodes_total}`,'qua get_metrics'],
+   ['','Validator',String(n.validators?.length??'–'),'giữ slot hiện tại: '+esc(n.next_proposer_label||short(n.next_proposer))],
+   [pend.length?'bad':'','Chờ duyệt',String(pend.length),`mempool ${Math.round(mp*100)}% · sàn phí ${fmt(n.fee_floor)}`]]
+   .map(([c,k,v,d])=>`<div class="${c}"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`).join('');
+  const q=D.proposals.filter(p=>p.active).slice(0,5);
+  $('ovQ').innerHTML=q.length?q.map(p=>`<li><span class="tag ${p.state==='blocked'?'c':'w'}">${p.state==='blocked'?'Bị chặn':'Chờ duyệt'}</span><span class="grow"><b>${esc(title(p))}</b><br><span class="mute" style="font-size:14px">${esc(p.id)} · agent ${esc(p.agent)} · ${esc(p.policy_reason)}</span></span></li>`).join(''):'<li class="mute">Không agent nào đang đề xuất.</li>';
+  $('ovInc').innerHTML=open.length?open.slice(0,5).map(i=>`<li><span class="tag ${i.severity===1?'c':'w'}">SEV${i.severity}</span><span class="grow">${esc(i.title)}<br><span class="mute" style="font-size:14px">${esc(i.id)} · mở ${ago(i.opened_ms,D.now_ms)}</span></span></li>`).join(''):'<li class="mute">Không có sự cố đang mở.</li>';
+  drawHeight();$('rateNow').textContent=n.blocks_per_min!=null?n.blocks_per_min+' block/phút':'';
+}
+function drawHeight(){
+  const svg=$('hC'),W=svg.clientWidth||400,H=120,d=D.history;
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
+  if(d.length<2){svg.innerHTML=`<text x="0" y="60" font-size="14" fill="var(--mute)">Cần thêm vài lần đọc để vẽ.</text>`;return}
+  const t0=d[0][0],t1=d[d.length-1][0],h0=d[0][1],h1=Math.max(d[d.length-1][1],h0+1);
+  const x=t=>(t-t0)/Math.max(1,t1-t0)*(W-70),y=h=>8+(H-30)*(1-(h-h0)/(h1-h0));
+  const pts=d.map(([t,h])=>`${x(t).toFixed(1)},${y(h).toFixed(1)}`).join(' ');
+  svg.innerHTML=`<polyline points="${pts}" fill="none" stroke="var(--ink)" stroke-width="2"/>
+   <circle cx="${x(t1)}" cy="${y(d[d.length-1][1])}" r="4" fill="var(--acc)"/>
+   <text x="${W-4}" y="16" font-size="13" text-anchor="end" fill="var(--mute)">#${fmt(h1)}</text>
+   <text x="${W-4}" y="${H-24}" font-size="13" text-anchor="end" fill="var(--mute)">#${fmt(h0)}</text>
+   <text x="0" y="${H-4}" font-size="13" fill="var(--mute)">${dur(t1-t0)} trước</text><text x="${W-70}" y="${H-4}" font-size="13" text-anchor="end" fill="var(--mute)">bây giờ</text>`;
+}
+function vConsensus(){
+  const n=N(),vs=D.validators,bl=[...D.recent_blocks].reverse().slice(-40);
+  $('csNote').textContent=bl.length?`#${fmt(bl[0].height)} tới #${fmt(bl[bl.length-1].height)}`:'';
+  const svg=$('lanes'),W=svg.clientWidth||600,padL=120,padT=24,rowH=30,H=padT+rowH*Math.max(1,vs.length)+26;
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.setAttribute('height',H);
+  const row={};vs.forEach((v,i)=>row[v.address]=i);
+  const cw=bl.length>1?(W-padL-20)/(bl.length-1):0,X=k=>padL+k*cw,Y=i=>padT+rowH*i+rowH/2;
+  let o='';
+  vs.forEach((v,i)=>{o+=`<text x="${padL-16}" y="${Y(i)+4}" font-size="13" text-anchor="end" fill="${v.status==='ok'?'var(--mute)':'var(--acc)'}" font-weight="${v.status==='ok'?400:700}">${esc(v.label||short(v.address))}</text><line x1="${padL-6}" x2="${W-10}" y1="${Y(i)}" y2="${Y(i)}" stroke="var(--line)"/>`});
+  bl.forEach((b,k)=>{const r=row[b.proposer];if(r==null)return;
+    if(b.gap_ms!=null&&n.slot_ms&&b.gap_ms>1.5*n.slot_ms&&k>0)o+=`<line x1="${X(k)-cw/2}" x2="${X(k)-cw/2}" y1="${padT-4}" y2="${padT+rowH*vs.length}" stroke="var(--acc)" stroke-width="2"><title>Cách block trước ${fmt(b.gap_ms)} ms</title></line>`;
+    o+=`<circle cx="${X(k)}" cy="${Y(r)}" r="${b.txs?6:4.5}" fill="${b.txs?'var(--ink)':'var(--panel)'}" stroke="var(--ink)" stroke-width="2"><title>#${b.height} · ${b.txs} giao dịch</title></circle>`});
+  const nxt=row[n.next_proposer];
+  if(nxt!=null)o+=`<circle cx="${W-10}" cy="${Y(nxt)}" r="7" fill="none" stroke="var(--acc)" stroke-width="3" stroke-dasharray="3 3"><title>Giữ slot hiện tại</title></circle><text x="${W-10}" y="${padT-8}" font-size="13" text-anchor="end" fill="var(--acc)" font-weight="600">slot hiện tại</text>`;
+  if(!bl.length)o+=`<text x="${padL}" y="${padT+10}" font-size="14" fill="var(--mute)">Chưa có block nào ngoài genesis.</text>`;
+  svg.innerHTML=o;
+  $('tipT').innerHTML=D.nodes.map(x=>`<tr><td><b>${esc(x.name)}</b>${x.is_reference?' <span class="tag k">tham chiếu</span>':''}</td><td class="num">${x.reachable?'#'+fmt(x.height):'–'}</td><td><code>${x.reachable?esc(short(x.tip_hash)):'–'}</code></td><td class="num">${x.lag??'–'}</td><td>${!x.reachable?'<span class="tag c">Không đọc được</span>':x.genesis_ok===false?'<span class="tag c">Genesis khác</span>':x.lag===0&&x.tip_hash!==n.tip_hash?'<span class="tag c">Khác hash</span>':x.lag===0?'<span class="tag ok">Khớp</span>':'<span class="tag w">Đang theo sau</span>'}</td></tr>`).join('');
+}
+const KIND={remove_validator:t=>`Gỡ validator ${t} khỏi lịch slot`,add_validator:t=>`Thêm validator ${t}`,set_fee_floor:t=>`Đặt sàn phí mempool thành ${t}`};
+function title(p){const t=p.kind==='set_fee_floor'?p.target:(p.target_label||short(p.target));return(KIND[p.kind]||(x=>p.kind+' '+x))(t)}
+function vAgents(){
+  const c=D.console,ap=c.approvals;
+  $('agRules').innerHTML=[`enable_agent_autonomy = false: mọi đề xuất cần người duyệt`,`Chữ ký: ${ap.required} trên ${ap.of}${ap.settled?'':', chưa chốt'}`,'ActionToken: chưa xây trong node','Slashing: không có, chờ tài liệu riêng',`policy ${c.policy_version}`].map(t=>`<span class="tag">${esc(t)}</span>`).join('');
+  const F=[['awaiting-approval','Chờ duyệt'],['blocked','Bị chính sách chặn'],['inactive','Không còn lặp lại'],['all','Tất cả']];
+  $('agF').innerHTML=F.map(([k,l])=>{const cnt=k==='all'?D.proposals.length:D.proposals.filter(p=>p.state===k).length;return`<button class="chip" aria-pressed="${UI.filter===k}" data-f="${k}">${l} · ${cnt}</button>`}).join('');
+  const list=D.proposals.filter(p=>UI.filter==='all'||p.state===UI.filter);
+  $('props').innerHTML=list.length?list.map(propCard).join(''):'<div class="card empty">Không có đề xuất ở mục này.</div>';
+  $('agT').innerHTML=D.agents.map(a=>`<tr><td><b>${esc(a.name)}</b><br><span class="mute" style="font-size:13px">${esc(a.type)}</span></td><td><code>${esc(Object.entries(a.params).map(([k,v])=>k+'='+v).join(', '))}</code></td><td class="num">${a.proposals}</td><td class="num">${a.blocked}</td></tr>`).join('');
+  $('polT').innerHTML=Object.entries(c.policy_limits).map(([k,v])=>`<dt>${esc(k)}</dt><dd><code>${esc(Array.isArray(v)?(v.length?v.join(', '):'trống'):v)}</code></dd>`).join('');
+  $('audit').innerHTML=D.audit.length?D.audit.slice(0,30).map(l=>`<li><time>${clock(l.t)} · ${esc(l.kind)} · policy ${esc(l.policy_version)}</time>${esc(l.text)}</li>`).join(''):'<li class="mute">Chưa có mục nào.</li>';
+}
+function propCard(p){
+  const st={'awaiting-approval':['w','Qua chính sách, chờ người duyệt'],blocked:['c','Bị chính sách chặn'],inactive:['','Không còn lặp lại']}[p.state];
+  const n=N(),imp=p.kind==='remove_validator'?[['Validator sau đó',`${n.validators.length-1} / ${n.validators.length}`],['Tối thiểu của chính sách',D.console.policy_limits.min_validators],['Hiệu lực','Chưa có epoch: đổi ngay khi áp dụng']]:p.kind==='set_fee_floor'?[['Sàn phí hiện tại',fmt(n.fee_floor)],['Đề xuất',p.target],['Mempool',n.mempool_capacity?Math.round(n.mempool_size/n.mempool_capacity*100)+'%':'–']]:[['Validator sau đó',n.validators.length+1],['Danh sách cho phép',D.console.policy_limits.validator_allowlist.length+' địa chỉ'],['Hiệu lực','Ngay khi áp dụng']];
+  return`<article class="prop ${p.state==='awaiting-approval'?'hi':''}" aria-labelledby="h-${esc(p.id)}">
+   <div class="ch" style="margin:0"><h3 id="h-${esc(p.id)}">${esc(title(p))}</h3><span class="tag ${st[0]}">${st[1]}</span></div>
+   <div class="meta"><span class="mono">${esc(p.id)}</span><span>Agent ${esc(p.agent)}</span><span>Hành động <code>${esc(p.kind)}</code></span><span>Tại #${fmt(p.height)}</span><span>Lặp ${p.count} lần</span><span>Lần đầu ${clock(p.first_ms)} · gần nhất ${ago(p.last_ms,D.now_ms)}</span></div>
+   ${p.reason?`<p>${esc(p.reason)}</p>`:''}
+   ${p.kind!=='set_fee_floor'?`<p class="mute" style="font-size:14px">Địa chỉ: <code>${esc(p.target)}</code></p>`:''}
+   <div class="impact">${imp.map(([k,v])=>`<div><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('')}</div>
+   <ul class="checks"><li>${p.policy_approved?ICON.ok:ICON.no}<span>Chính sách: ${esc(p.policy_reason)}</span></li></ul>
+   <div class="ch" style="margin:0"><span class="mute" style="font-size:14px;flex:1 1 300px">${p.state==='awaiting-approval'?`Cần ${D.console.approvals.required} trên ${D.console.approvals.of} chữ ký người duyệt để cấp ActionToken. Đường ký này chưa có trong node, nên chưa ký được ở đây.`:p.state==='blocked'?'Chính sách đã chặn; không cần người duyệt.':'Agent không còn lặp lại đề xuất này.'}</span>
+    <span class="acts"><button class="btn" disabled title="Chưa có đường ActionToken">Từ chối</button><button class="btn pri" disabled title="Chưa có đường ActionToken">Ký duyệt</button></span></div>
+  </article>`;
+}
+function vIncidents(){
+  const L=D.incidents;
+  if(!UI.incSel||!L.some(i=>i.id===UI.incSel))UI.incSel=L[0]?.id||null;
+  $('incL').innerHTML=L.length?L.map(i=>`<li><span class="tag ${i.status==='resolved'?'ok':i.severity===1?'c':'w'}">${i.status==='resolved'?'Đã đóng':'SEV'+i.severity}</span><span class="grow"><button class="lnk" data-inc="${esc(i.id)}" aria-pressed="${UI.incSel===i.id}">${esc(i.id)}</button> ${esc(i.title)}<br><span class="mute" style="font-size:14px">${esc(i.detector)} · mở ${ago(i.opened_ms,D.now_ms)}</span></span></li>`).join(''):'<li class="mute">Chưa có sự cố nào kể từ khi console khởi động.</li>';
+  const i=L.find(x=>x.id===UI.incSel);
+  $('incD').innerHTML=i?`<div class="ch"><h2>${esc(i.id)}</h2><span class="tag ${i.status==='resolved'?'ok':'c'}">${i.status==='resolved'?'Đã đóng':'Đang mở'}</span></div>
+   <p style="margin-bottom:12px"><b>${esc(i.title)}</b></p>
+   <dl class="kv" style="margin-bottom:14px"><dt>Bộ phát hiện</dt><dd><code>${esc(i.detector)}</code></dd><dt>Mức</dt><dd>SEV${i.severity}</dd><dt>Mở lúc</dt><dd>${stamp(i.opened_ms)}</dd><dt>Đóng lúc</dt><dd>${stamp(i.resolved_ms)}</dd><dt>Đề xuất liên quan</dt><dd>${i.proposal?`<a href="#agents">${esc(i.proposal)}</a>`:'Không có'}</dd></dl>
+   <ul class="tl">${i.timeline.map(e=>`<li><time>${clock(e.t)}</time>${esc(e.text)}</li>`).join('')}</ul>`:'<p class="mute">Chọn một sự cố.</p>';
+}
+let blkSeq=0;
+async function loadBlocks(){
+  // Only the newest request may draw, so a slow earlier answer cannot
+  // replace a later one.
+  const seq=++blkSeq;
+  try{
+    const qs=UI.before!=null?`?before=${UI.before}&limit=20`:'?limit=20';
+    const page=await getJSON('api/v1/blocks'+qs);if(seq!==blkSeq)return;
+    UI.page=page;drawBlocks();
+  }catch(e){if(seq!==blkSeq)return;$('blkT').innerHTML=`<tr><td colspan="7" class="empty">Không đọc được block: ${esc(e.message)}</td></tr>`}
+}
+// Digits up to the chain's height are a height; anything else is searched as
+// a hash prefix or a node name, since a hash can start with digits only.
+function isHeight(v){return /^\d+$/.test(v)&&(D?.network?.height==null||+v<=D.network.height)}
+function drawBlocks(){
+  const pg=UI.page;if(!pg)return;
+  const q=UI.q.trim().toLowerCase();
+  let rows=pg.blocks;
+  if(q&&!isHeight(q)){const pool=[...D.recent_blocks,...pg.blocks];const seen=new Set();rows=pool.filter(b=>{if(seen.has(b.height))return false;seen.add(b.height);return b.hash.startsWith(q.replace(/^0x/,''))||(lbl(b.proposer)||'').toLowerCase().includes(q)})}
+  $('blkT').innerHTML=rows.length?rows.map(b=>`<tr class="click" data-h="${b.height}" tabindex="0"><td><b>#${fmt(b.height)}</b></td><td><code>${esc(short(b.hash))}</code></td><td class="num">${b.txs}</td><td class="num">${fmt(b.fees)}</td><td>${esc(b.height===0?'genesis':lbl(b.proposer))}</td><td>${stamp(b.timestamp_ms)}</td><td><span class="tag w">COMMITTED</span></td></tr>`).join(''):'<tr><td colspan="7" class="empty">Không có block khớp.</td></tr>';
+  const lo=pg.blocks.length?pg.blocks[pg.blocks.length-1].height:0,hi=pg.blocks.length?pg.blocks[0].height:0;
+  $('pgI').textContent=q&&!isHeight(q)?`${rows.length} block khớp trong các block đã tải`:`#${fmt(lo)} tới #${fmt(hi)} trên #${fmt(pg.height)} · đọc từ ${pg.source||'–'}`;
+  $('pgP').disabled=lo<=0;$('pgN').disabled=hi>=pg.height;
+}
+async function openBlock(h){
+  try{const b=await getJSON('api/v1/blocks/'+h);
+    $('dlgT').textContent='Block #'+fmt(b.height);
+    $('dlgB').innerHTML=`<dl class="kv"><dt>Hash</dt><dd><code>${esc(b.hash)}</code></dd><dt>Block cha</dt><dd><code>${esc(b.parent)}</code></dd><dt>Đề xuất bởi</dt><dd>${esc(b.height===0?'genesis':lbl(b.proposer))}<br><code>${esc(b.proposer)}</code></dd><dt>Thời điểm</dt><dd>${stamp(b.timestamp_ms)} (đồng hồ node đề xuất)</dd><dt>tx_root</dt><dd><code>${esc(b.tx_root)}</code></dd><dt>Mức</dt><dd><span class="tag w">COMMITTED</span> chưa có FINAL trong node này</dd></dl>
+     <h3>Giao dịch (${b.transactions.length})</h3>${b.transactions.length?`<div class="scroll"><table><thead><tr><th>Id</th><th>Từ</th><th>Tới</th><th class="num">Số lượng</th><th class="num">Phí</th><th class="num">Nonce</th></tr></thead><tbody>${b.transactions.map(t=>`<tr><td><code>${esc(short(t.id))}</code></td><td><code>${esc(short(t.from))}</code></td><td><code>${esc(short(t.to))}</code></td><td class="num">${fmt(t.amount)}</td><td class="num">${fmt(t.fee)}</td><td class="num">${t.nonce}</td></tr>`).join('')}</tbody></table></div>`:'<p class="mute">Block rỗng.</p>'}`;
+    $('dlg').showModal();
+  }catch(e){$('live').textContent='Không mở được block: '+e.message}
+}
+function vValidators(){
+  const n=N();
+  $('vaSub').textContent=`${D.validators.length} validator trong lịch slot, theo thứ tự slot. Giữ slot hiện tại: ${n.next_proposer_label||short(n.next_proposer)}. Danh sách đọc từ ${n.reference||'–'}; chưa có stake, uy tín hay epoch trong node này.`;
+  const ST={ok:['ok','Đang tạo block'],offline:['c','Node không trả lời'],'missing-slots':['w','Lỡ slot liên tiếp'],'no-node':['w','Không node nào console đọc giữ khóa này']};
+  $('vaT').innerHTML=D.validators.map(v=>{const s=ST[v.status]||['',v.status];return`<tr><td class="num">${v.slot}${v.is_next?' <span class="tag k">slot hiện tại</span>':''}</td><td><code>${esc(short(v.address))}</code></td><td>${esc(v.label||'–')}</td><td><span class="tag ${s[0]}">${s[1]}</span></td><td class="num">${fmt(v.blocks)}</td><td><span class="mini"><i style="width:${Math.round(v.share*100)}%"></i></span> ${Math.round(v.share*100)}%</td><td>${v.last_height!=null?'#'+fmt(v.last_height)+' · '+ago(v.last_ms,D.now_ms):'–'}</td></tr>`}).join('')||'<tr><td colspan="7" class="empty">Chưa đọc được validator set.</td></tr>';
+}
+function vInfra(){
+  $('nodeT').innerHTML=D.nodes.map(x=>`<tr><td><b>${esc(x.name)}</b>${x.is_reference?' <span class="tag k">tham chiếu</span>':''}</td><td><code>${esc(x.endpoint)}</code></td><td>${x.reachable?'<span class="tag ok">Trả lời</span>':`<span class="tag c">Không trả lời</span><br><span class="mute" style="font-size:13px">${esc(x.error||'')}${x.last_seen_ms?' · lần cuối '+ago(x.last_seen_ms,D.now_ms):''}</span>`}</td><td class="num">${x.latency_ms!=null?x.latency_ms+' ms':'–'}</td><td class="num">${x.height!=null?'#'+fmt(x.height):'–'}</td><td>${x.validator?'validator <code>'+esc(short(x.validator))+'</code>':'chỉ theo dõi'}</td><td>${x.reachable&&x.peer_count!=null?x.peer_count+' peer':'–'}</td><td>${x.started_ms?ago(x.started_ms,D.now_ms):'–'}</td></tr>`).join('');
+  const L=[['chain-core','ok','Sổ cái Rust: block, giao dịch, mempool, lịch validator'],['chain-node','ok','Node P2P qua TCP, có get_metrics, get_node_info, get_blocks chỉ đọc'],['chain-py','ok','Cầu nối PyO3 cho agent chạy trong tiến trình'],['agentnet','ok','Agent, chính sách cố định, coordinator chế độ tư vấn'],['agentnet.console','ok','Bảng này: đọc node, phát hiện sự cố, API chỉ đọc'],['Consensus DAG-BFT + PBFT','w','Chưa có: mục 4 của ARCH-BASELINE-002'],['ActionToken, Approval Gate','w','Chưa có: mục 6.2, 6.3'],['SSO cho console','w','Chưa có: console chỉ mở trên 127.0.0.1']];
+  $('layers').innerHTML=L.map(([k,s,t])=>`<li><span class="tag ${s}">${s==='ok'?'Có':'Chưa có'}</span><span class="grow"><b>${esc(k)}</b><br><span class="mute" style="font-size:14px">${esc(t)}</span></span></li>`).join('');
+  $('caps').innerHTML=D.nodes.filter(x=>x.reachable&&x.mempool_capacity).map(x=>{const p=x.mempool_size/x.mempool_capacity*100;return`<div class="bar ${p>=70?'hot':''}"><span>${esc(x.name)}</span><span class="t"><i style="width:${Math.max(1,Math.min(100,p))}%"></i></span><b>${p.toFixed(p<1?1:0)}%</b></div>`}).join('')||'<p class="mute">Không đọc được node nào.</p>';
+}
+function render(){
+  header();drawNav();
+  ({overview:vOverview,consensus:vConsensus,agents:vAgents,incidents:vIncidents,explorer:()=>{if(UI.before==null&&!UI.q)loadBlocks();else drawBlocks()},validators:vValidators,infra:vInfra})[UI.view]();
+}
+
+/* ---------- events ---------- */
+document.addEventListener('click',e=>{
+  const t=e.target.closest('[data-f],[data-inc],tr[data-h]');if(!t)return;
+  if(t.dataset.f){UI.filter=t.dataset.f;vAgents()}
+  else if(t.dataset.inc){UI.incSel=t.dataset.inc;vIncidents()}
+  else if(t.dataset.h)openBlock(t.dataset.h);
+});
+document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('tr[data-h]'))openBlock(e.target.dataset.h)});
+$('dlgX').onclick=()=>$('dlg').close();
+$('pgP').onclick=()=>{const b=UI.page?.blocks;if(b?.length){UI.before=b[b.length-1].height;loadBlocks()}};
+$('pgN').onclick=()=>{const b=UI.page?.blocks;if(b?.length){const nb=b[0].height+21;UI.before=nb>UI.page.height?null:nb;loadBlocks()}};
+$('bTop').onclick=()=>{UI.before=null;UI.q='';$('q').value='';loadBlocks()};
+$('q').addEventListener('input',e=>{UI.q=e.target.value;const v=UI.q.trim();clearTimeout(UI.qTimer);if(isHeight(v)){UI.before=+v+1;UI.qTimer=setTimeout(loadBlocks,250)}else if(!v){UI.before=null;loadBlocks()}else drawBlocks()});
+$('bPause').onclick=()=>{UI.paused=!UI.paused;$('bPause').setAttribute('aria-pressed',UI.paused);$('bPauseT').textContent=UI.paused?'Tiếp tục':'Tạm dừng';if(!UI.paused)refresh()};
+let gk=0;
+addEventListener('keydown',e=>{
+  if(e.target.matches('input')||e.ctrlKey||e.metaKey||e.altKey||$('dlg').open)return;
+  if(e.key==='/'){e.preventDefault();go('explorer');$('q').focus();return}
+  if(e.key==='p'||e.key==='P'){$('bPause').click();return}
+  if(e.key==='g'){gk=Date.now();return}
+  if(Date.now()-gk<1200){const n=NAV.find(n=>n[2]===e.key.toLowerCase());if(n){go(n[0]);gk=0}}
+});
+go(location.hash.slice(1)||'overview');
+refresh();setInterval(refresh,2000);
+}
+</script>
+</body>
+</html>

@@ -21,6 +21,7 @@ the code changes, update this document in the same change.
 9. [Configuration and defaults](#9-configuration-and-defaults)
 10. [Testing and CI](#10-testing-and-ci)
 11. [Current limits and roadmap](#11-current-limits-and-roadmap)
+12. [Operator console and the Docker network](#12-operator-console-and-the-docker-network)
 
 ---
 
@@ -375,6 +376,8 @@ connection is closed.
 | `submit_vote` | `vote` | Client: submit a signed vote. |
 | `submitted` | `id` | Accepted; the id of the transaction or vote. |
 | `rejected` | `reason` | Refused, with the error text. |
+| `get_node_info` | — | Client: ask for a description of the node. |
+| `node_info` | `info` | Returns `NodeInfo`: protocol version, genesis, validator key address (if any), number of peers (not their addresses), highest height a peer claimed, `slot_ms`, start time. It describes this node only; nothing in it went through consensus. |
 
 Current protocol version: `PROTOCOL_VERSION = 2`.
 
@@ -396,10 +399,11 @@ sequenceDiagram
 
 - `hello` (or a client message) must arrive within **10 seconds**, or the
   connection is closed.
-- Before `hello`, only the client messages `get_metrics`, `submit_tx` and
-  `submit_vote` are answered; any other message closes the connection. This
-  lets clients (Python agents) read metrics and submit signed votes without
-  joining as a peer. Submissions are signed by their author and checked
+- Before `hello`, only the client messages are answered: the read-only
+  `get_metrics`, `get_node_info` and `get_blocks`, and `submit_tx` and
+  `submit_vote`; any other message closes the connection. This lets clients
+  (Python agents, the operator console) read a node and submit signed votes
+  without joining as a peer. Submissions are signed by their author and checked
   exactly like gossip, then gossiped on.
 - A second `hello` on the same connection also closes it.
 
@@ -436,6 +440,13 @@ flowchart TD
   further back: the node asks for the window 128 blocks earlier, until the
   branches meet.
 - Synced blocks are not gossiped again.
+- **Storage:** with `--data-dir`, the node writes its canonical blocks to
+  `<dir>/blocks/<height>.json` (written to a temporary name, then renamed).
+  After a reorg it rewrites the replaced heights and deletes stored blocks
+  above the new tip. On start the stored blocks are imported again through
+  `import_block`, so a damaged or edited file is caught like a block from a
+  peer, and loading stops there. The directory records its genesis hash; a
+  node started on a directory from another chain refuses to start.
 
 ### 4.7 Block production
 
@@ -443,20 +454,25 @@ A validator wakes about four times per slot. When the current slot is after
 the tip's slot and this validator owns it (in the tip state's validator
 set), it calls `produce_block(kp, now)`, marks the block as seen and
 broadcasts it. No node waits on what its peers claim, so a lying peer cannot
-stall production.
+stall production. One exception covers restarts: a validator that was given
+peers and has none yet waits up to 10 slots for one to finish `hello`, so it
+syncs before building on a stale tip of its own.
 
 ### 4.8 The `agentnet-node` binary
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:7000` | Listen address. |
-| `--peer` | — | Peer to dial (repeatable); the node reconnects on its own. |
+| `--peer` | — | Peer to dial, as `ip:port` or `host:port` (for example a Docker service name); repeatable. The node reconnects on its own and resolves the name again on every dial. |
 | `--validators` | `v0,v1,v2` | Validator labels in schedule order; must be the same on every node. |
 | `--key` | — | Label of this node's key; leave it out to run a node that only follows the chain. |
 | `--alloc` | `alice=1000000` | Genesis balance as `LABEL=AMOUNT` (repeatable). |
 | `--slot-ms` | `1000` | Slot length; part of the genesis, so the same on every node. |
 | `--fee-floor` | `1` | Initial fee floor. |
+| `--data-dir` | — | Keep blocks here across restarts (section 4.6). |
 | `--metrics-every` | `10` | Seconds between status log lines; `0` turns them off. |
+
+The node stops on Ctrl-C and on SIGTERM, which is what `docker stop` sends.
 
 Keys derived from labels (`insecure_from_label`) are **for development
 networks only**: anyone who knows the label can sign.
@@ -704,10 +720,11 @@ sequenceDiagram
 | Layer | Where | What |
 | --- | --- | --- |
 | Rust unit | `#[cfg(test)]` in each module | Signatures, hex, Merkle, slot ownership, ledger, mempool and vote selection, governance (majority, expiry, vote rules, failed enactment), block import, skipped slots, fork choice and reorg, genesis, metrics JSON, protocol framing. |
-| Rust network | `crates/chain-node/tests/network.rs` | Real TCP on localhost: 3 validators in a line agree and a late node syncs; with one validator offline the chain continues and the other two vote it out; two partitioned validators converge after connecting; a different genesis is refused; clients can read and submit before `hello`, gossip before `hello` is refused. |
+| Rust network | `crates/chain-node/tests/network.rs` | Real TCP on localhost: 3 validators in a line agree and a late node syncs; with one validator offline the chain continues and the other two vote it out; two partitioned validators converge after connecting; a different genesis is refused; clients can read and submit before `hello`, gossip before `hello` is refused; `get_node_info` and `get_blocks` before `hello`, with no peer addresses in the answer; peers given by host name; a restart from `--data-dir`, a directory from another chain, a damaged file, a validator restarted from disk catching up, a reorg rewriting the stored blocks. |
 | Python unit | `tests/python/test_policy.py`, `test_agents.py`, `test_coordinator.py` | `Policy` rules, agent behaviour, model reply parsing, the coordinator passes on only approved actions. |
 | Python end to end | `test_integration.py` | Through the Rust extension: transfers, errors, block import, reorg, majority votes, the voting adapter, the full simulation. |
 | Python network | `test_net.py` | `NodeClient` against a fake node; two real `agentnet-node` processes where Python agents on each validator vote a fee change into effect. |
+| Operator console | `test_console.py` | Incident detectors, a removal proposal the policy blocks, clearing the cache when the genesis changes, the HTTP API and refusal of every write method, block hash and transaction id matching Rust, reading a real node, a slow node not holding up the others. |
 
 CI (`.github/workflows/ci.yml`), run on every pull request and every push to `main`:
 
@@ -715,6 +732,8 @@ CI (`.github/workflows/ci.yml`), run on every pull request and every push to `ma
 - **python** (3.10 and 3.13): `pip install -e ".[dev]"`, `ruff check`,
   `ruff format --check`, `mypy` (strict), `cargo build -p chain-node`, `pytest`,
   a simulation run.
+- **docker:** builds both images, runs `docker compose up`, and waits until
+  the console reads all 4 nodes and the chain passes height 5.
 
 ---
 
@@ -724,6 +743,64 @@ CI (`.github/workflows/ci.yml`), run on every pull request and every push to `ma
 | --- | --- | --- |
 | Finality | Longest chain with slots; blocks can be reverted by a longer branch. | A BFT layer (for example Tendermint or HotStuff style) or a finality gadget over the slot chain. |
 | Network security | Plain, unauthenticated TCP. | Encrypted, authenticated transport (for example Noise), peer scoring and banning, peer discovery, equivocation detection and evidence. |
-| Storage | In memory; one full state per block. | Persist blocks and state (for example RocksDB or sled), restart from disk, prune old side branches and states. |
+| Storage | Canonical blocks as one JSON file per height with `--data-dir`; state is rebuilt by replaying them. One full state per block in memory. | A real store (for example RocksDB or sled) with state snapshots; prune old side branches and states. |
 | Governance | Three action kinds; simple majority. | More parameters (block size, slot length at an epoch boundary), different thresholds per action. |
 | Agent evaluation | One simulation scenario. | Run the simulation across many seeds and fault scenarios to score combinations of agents and `Policy`. |
+| Operator console | Read-only, no login, published on `127.0.0.1` only. | SSO and roles in front of the read API; the ActionToken signing path (ARCH-BASELINE-002 sections 6.2, 6.3). |
+
+---
+
+## 12. Operator console and the Docker network
+
+The operator console (`python/agentnet/console`) is the operators' interface
+from section 17 of ARCH-BASELINE-002, applied to what the node has today. It
+**only reads**:
+
+```mermaid
+flowchart LR
+    subgraph Docker["Docker network chain"]
+        N0[node-0 v0] --- N1[node-1 v1] --- N2[node-2 v2] --- F[follower]
+        N0 --- N2
+        N0 --- F
+        N1 --- F
+    end
+    C[console: Collector] -- "get_metrics, get_node_info, get_blocks (TCP, before hello)" --> N0 & N1 & N2 & F
+    C -- "policy + agents, advisory mode" --> P[proposals, incidents, audit log]
+    U[Browser 127.0.0.1:8080] -- "GET /api/v1/*" --> C
+```
+
+- **Read path:** `Collector` reads every node each 2 seconds with the three
+  read-only requests, picks as reference the node on the majority genesis with
+  the greatest height, and serves `GET /api/v1/state`, `GET /api/v1/blocks`,
+  `GET /api/v1/blocks/{h}` and the page at `/`. Nodes are read in parallel; a
+  slow one does not hold up the others, and its answer is used by a later read.
+- **No write path:** the HTTP server has only `GET` and `HEAD`; any other
+  method gets 405. The console holds no keys. Agents run through a
+  `Coordinator` whose adapter always refuses `apply`, so proposals are only
+  recorded with the `Policy` decision. The sign buttons are disabled because
+  the ActionToken path does not exist in the node yet.
+- **Incident detectors:** node unreachable, chain stalled (tip older than 5
+  slots and at least 10 seconds), a node more than 5 blocks behind, two nodes
+  with different hashes at the same height, a different genesis, a node with
+  no peers, a validator that missed at least 2 of its slots in a row (by the
+  chain's own count, `missed_in_a_row`), mempool above 70% / 90%. Incidents close by themselves when the
+  condition clears; every open, close and policy decision goes to the audit
+  log with `policy_version`.
+- **Differences from the section 17 mock-up:** the node runs slot-based PoA
+  with longest-chain fork choice and on-chain governance votes, and has no DAG, PBFT checkpoints, epochs, stake or ActionToken yet. The
+  console draws no made-up data for those parts and says they are missing;
+  blocks show as COMMITTED and never as final.
+- **Open decisions (section 17.3)** are left configurable or noted, not
+  decided here: approver signatures (`CONSOLE_APPROVALS`, default `2-of-3`,
+  shown as not settled), slashing (none), auto-approval of low-risk proposals
+  (always off), an ADR for the read API.
+
+Run the network with `docker compose up --build -d` and open
+`http://127.0.0.1:8080`. To see a validator fail: `docker compose stop node-2`;
+the console reports node-2 unreachable and, after two of its slots, the
+missed slots, while node-0 and node-1 go on producing in theirs. The
+console's liveness agent proposes removing node-2, and the policy blocks it
+because three validators is the minimum. `docker compose start node-2`
+reloads its blocks from its volume, syncs the rest, and the incidents close.
+Blocks survive `docker compose down`; `docker compose down -v` deletes the
+volumes and starts a new chain.

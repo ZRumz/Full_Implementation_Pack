@@ -35,6 +35,8 @@ The full architecture document is in [English](docs/ARCHITECTURE.en.md) and [Vie
 | `crates/chain-node` | Peer-to-peer node library and the `agentnet-node` binary. |
 | `crates/chain-py` | PyO3 bindings, built as `agentnet._chain`. |
 | `python/agentnet` | Agents, the policy guard, the coordinator, adapters, a node client and a local simulator. |
+| `python/agentnet/console` | Read-only operator console: reads the nodes, raises incidents, serves a page and a JSON read API. |
+| `docker/`, `docker-compose.yml` | Images for the node and the console, and a local network of four nodes plus the console. |
 | `tests/python` | Unit tests for the Python side and end-to-end tests through the extension and against live nodes. |
 
 ## How control flows
@@ -150,7 +152,8 @@ and policy run, and approved actions are only logged.
 - **Handshake:** both sides open with `hello`. A peer with a different
   protocol version or genesis hash is dropped. The genesis hash commits to
   the whole genesis configuration.
-- **Clients:** before `hello`, a connection may send `get_metrics`,
+- **Clients:** before `hello`, a connection may send the read-only requests
+  `get_metrics`, `get_node_info` and `get_blocks`, and the submissions
   `submit_tx` and `submit_vote` (answered with `submitted` or `rejected`).
   Anything else closes it.
 - **Gossip:** transactions, votes and blocks are forwarded to every other
@@ -158,6 +161,8 @@ and policy run, and approved actions are only logged.
   are forwarded too, so every node can apply fork choice.
 - **Sync:** a block with an unknown parent makes the node ask that peer for
   its recent blocks, reaching further back until the branches meet.
+- **Storage:** with `--data-dir`, a node keeps its canonical blocks on disk
+  and replays them on start, so a restart resumes where it stopped.
 - **Validation:** blocks from peers go through `Chain::import_block`, the
   same checks a local block passes. Blocks stamped more than 5 s in the
   future are dropped.
@@ -191,6 +196,48 @@ from agentnet.agents import ModelAgent
 
 agent = ModelAgent(complete=lambda prompt: my_llm_client(prompt))
 ```
+
+### Docker network and operator console
+
+Three validators, one following node and the operator console:
+
+```bash
+docker compose up --build -d
+```
+
+Then open <http://127.0.0.1:8080>. The console reads every node with the
+read-only requests above, runs the agents in advisory mode, and shows height,
+validators, blocks, incidents and agent proposals. It has no route that
+writes to a node and holds no keys; it has no login either, so it is
+published on 127.0.0.1 only.
+
+Check which nodes the console can read, and why not:
+
+```bash
+docker compose run --rm --no-deps console --check
+```
+
+Stop a validator: the others keep producing in their own slots, and the
+console reports node-2 unreachable and its missed slots:
+
+```bash
+docker compose stop node-2
+```
+
+```bash
+docker compose start node-2
+```
+
+Run the console without Docker against local nodes:
+
+```bash
+python -m agentnet.console --nodes node-0=127.0.0.1:7000,node-1=127.0.0.1:7001,node-2=127.0.0.1:7002
+```
+
+To connect the console to nodes in Docker Desktop on your own machine
+(publishing node ports, `host.docker.internal`, another console port), see
+[docs/DOCKER_DESKTOP.md](docs/DOCKER_DESKTOP.md) (Vietnamese). See [section 12 of the architecture document](docs/ARCHITECTURE.en.md#12-operator-console-and-the-docker-network)
+for what the console reads and what it leaves out.
 
 ## Scope and next steps
 

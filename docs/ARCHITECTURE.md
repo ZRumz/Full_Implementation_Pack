@@ -21,6 +21,7 @@ nhật tài liệu cùng lúc.
 9. [Cấu hình và tham số mặc định](#9-cấu-hình-và-tham-số-mặc-định)
 10. [Kiểm thử và CI](#10-kiểm-thử-và-ci)
 11. [Giới hạn hiện tại và lộ trình](#11-giới-hạn-hiện-tại-và-lộ-trình)
+12. [Bảng vận hành và cụm Docker](#12-bảng-vận-hành-và-cụm-docker)
 
 ---
 
@@ -371,6 +372,8 @@ lớn hơn **4 MiB** bị từ chối trước khi đọc thân, và kết nối
 | `submit_vote` | `vote` | Client: gửi một phiếu đã ký. |
 | `submitted` | `id` | Đã nhận; id của giao dịch hoặc phiếu. |
 | `rejected` | `reason` | Bị từ chối, kèm nội dung lỗi. |
+| `get_node_info` | — | Client: xin mô tả về node. |
+| `node_info` | `info` | Trả về `NodeInfo`: phiên bản giao thức, genesis, địa chỉ khóa validator (nếu có), số peer (không kèm địa chỉ của họ), độ cao lớn nhất peer báo, `slot_ms`, thời điểm khởi động. Nó chỉ mô tả node này; không phần nào đi qua đồng thuận. |
 
 Phiên bản giao thức hiện tại: `PROTOCOL_VERSION = 2`.
 
@@ -392,10 +395,11 @@ sequenceDiagram
 
 - `hello` (hoặc một thông điệp client) phải đến trong **10 giây**, nếu không
   kết nối bị đóng.
-- Trước `hello`, chỉ các thông điệp client `get_metrics`, `submit_tx` và
-  `submit_vote` được trả lời; thông điệp khác làm đóng kết nối. Nhờ đó client
-  (tác tử Python) đọc được metrics và gửi phiếu đã ký mà không cần tham gia
-  làm peer. Thứ được gửi lên do chính tác giả ký và được kiểm tra đúng như
+- Trước `hello`, chỉ các thông điệp client được trả lời: các yêu cầu chỉ đọc
+  `get_metrics`, `get_node_info` và `get_blocks`, cùng `submit_tx` và
+  `submit_vote`; thông điệp khác làm đóng kết nối. Nhờ đó client (tác tử
+  Python, bảng vận hành) đọc được node và gửi phiếu đã ký mà không cần tham
+  gia làm peer. Thứ được gửi lên do chính tác giả ký và được kiểm tra đúng như
   gossip, rồi được lan truyền tiếp.
 - `hello` thứ hai trên cùng kết nối cũng làm đóng kết nối.
 
@@ -430,6 +434,13 @@ flowchart TD
 - Nếu khối **đầu tiên** của lô có khối cha chưa biết, điểm rẽ nhánh còn xa
   hơn: node xin cửa sổ 128 khối trước đó, cho tới khi hai nhánh gặp nhau.
 - Khối đồng bộ không được gossip lại.
+- **Lưu trữ:** với `--data-dir`, node ghi các khối chính tắc vào
+  `<dir>/blocks/<độ cao>.json` (ghi ra tên tạm rồi đổi tên). Sau một reorg,
+  node ghi lại các độ cao bị thay và xoá khối đã lưu nằm trên đỉnh mới. Khi
+  khởi động, các khối đã lưu được nhập lại qua `import_block`, nên tệp hỏng
+  hoặc bị sửa bị bắt như khối từ peer, và việc nạp dừng ở đó. Thư mục ghi
+  lại hash genesis của nó; node khởi động trên thư mục của chuỗi khác sẽ từ
+  chối chạy.
 
 ### 4.7 Sản xuất khối
 
@@ -437,20 +448,25 @@ Validator thức dậy khoảng bốn lần mỗi slot. Khi slot hiện tại sa
 đỉnh và validator này sở hữu nó (theo tập validator trong trạng thái của
 đỉnh), nó gọi `produce_block(kp, now)`, đánh dấu khối là đã thấy và phát tới
 mọi peer. Không node nào chờ theo điều peer tuyên bố, nên một peer nói dối
-không thể làm dừng việc sản xuất.
+không thể làm dừng việc sản xuất. Có một ngoại lệ cho lúc khởi động lại:
+validator được cấu hình peer mà chưa có peer nào sẽ chờ tối đa 10 slot cho
+một peer hoàn tất `hello`, để đồng bộ trước khi xây trên đỉnh cũ của chính nó.
 
 ### 4.8 Binary `agentnet-node`
 
 | Cờ | Mặc định | Ý nghĩa |
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:7000` | Địa chỉ lắng nghe. |
-| `--peer` | — | Peer cần kết nối (lặp lại được); node tự kết nối lại. |
+| `--peer` | — | Peer cần kết nối, dạng `ip:port` hoặc `host:port` (ví dụ tên service Docker); lặp lại được. Node tự kết nối lại và phân giải lại tên ở mỗi lần kết nối. |
 | `--validators` | `v0,v1,v2` | Nhãn các validator theo thứ tự lịch; phải giống nhau trên mọi node. |
 | `--key` | — | Nhãn khóa của node này; bỏ trống để chạy node chỉ theo dõi chuỗi. |
 | `--alloc` | `alice=1000000` | Số dư genesis dạng `NHÃN=SỐ_LƯỢNG` (lặp lại được). |
 | `--slot-ms` | `1000` | Độ dài slot; thuộc genesis nên phải giống nhau trên mọi node. |
 | `--fee-floor` | `1` | Phí tối thiểu ban đầu. |
+| `--data-dir` | — | Giữ khối ở đây qua các lần khởi động lại (mục 4.6). |
 | `--metrics-every` | `10` | Số giây giữa các dòng log trạng thái; `0` để tắt. |
+
+Node dừng khi nhận Ctrl-C và SIGTERM, tín hiệu mà `docker stop` gửi.
 
 Khóa dẫn xuất từ nhãn (`insecure_from_label`) **chỉ dùng cho mạng phát
 triển**: ai biết nhãn đều ký được.
@@ -695,10 +711,11 @@ sequenceDiagram
 | Tầng | Vị trí | Nội dung |
 | --- | --- | --- |
 | Đơn vị Rust | `#[cfg(test)]` trong từng module | Chữ ký, hex, Merkle, quyền sở hữu slot, sổ cái, mempool và chọn phiếu, quản trị (đa số, hết hạn, luật phiếu, thi hành thất bại), nhập khối, slot bị bỏ qua, luật chọn nhánh và reorg, genesis, JSON metrics, khung giao thức. |
-| Mạng Rust | `crates/chain-node/tests/network.rs` | TCP thật trên localhost: 3 validator nối thành hàng thống nhất và node đến muộn đồng bộ được; khi một validator ngừng hoạt động chuỗi vẫn chạy và hai validator còn lại bỏ phiếu loại nó; hai validator bị chia cắt hội tụ sau khi kết nối; genesis khác bị từ chối; client đọc và gửi được trước `hello`, gossip trước `hello` bị từ chối. |
+| Mạng Rust | `crates/chain-node/tests/network.rs` | TCP thật trên localhost: 3 validator nối thành hàng thống nhất và node đến muộn đồng bộ được; khi một validator ngừng hoạt động chuỗi vẫn chạy và hai validator còn lại bỏ phiếu loại nó; hai validator bị chia cắt hội tụ sau khi kết nối; genesis khác bị từ chối; client đọc và gửi được trước `hello`, gossip trước `hello` bị từ chối; `get_node_info` và `get_blocks` trước `hello`, câu trả lời không kèm địa chỉ peer; peer cho bằng tên máy; khởi động lại từ `--data-dir`, thư mục của chuỗi khác, tệp hỏng, validator khởi động lại từ đĩa rồi đuổi kịp, reorg ghi lại các khối đã lưu. |
 | Đơn vị Python | `tests/python/test_policy.py`, `test_agents.py`, `test_coordinator.py` | Luật `Policy`, hành vi tác tử, phân tích trả lời mô hình, coordinator chỉ chuyển tiếp hành động đã duyệt. |
 | Đầu-cuối Python | `test_integration.py` | Qua extension Rust: chuyển tiền, lỗi, nhập khối, reorg, bỏ phiếu đa số, adapter bỏ phiếu, toàn bộ mô phỏng. |
 | Mạng Python | `test_net.py` | `NodeClient` với node giả; hai tiến trình `agentnet-node` thật, trong đó tác tử Python của mỗi validator bỏ phiếu đưa một thay đổi phí vào hiệu lực. |
+| Bảng vận hành | `test_console.py` | Bộ phát hiện sự cố, đề xuất loại validator bị chính sách chặn, xoá bộ đệm khi genesis đổi, API HTTP và việc từ chối mọi phương thức ghi, hash khối và id giao dịch khớp với Rust, đọc node thật, node chậm không giữ các node khác. |
 
 CI (`.github/workflows/ci.yml`), chạy trên mọi pull request và mọi push vào `main`:
 
@@ -706,6 +723,8 @@ CI (`.github/workflows/ci.yml`), chạy trên mọi pull request và mọi push 
 - **python** (3.10 và 3.13): `pip install -e ".[dev]"`, `ruff check`,
   `ruff format --check`, `mypy` (strict), `cargo build -p chain-node`, `pytest`,
   chạy một lần mô phỏng.
+- **docker:** build cả hai image, chạy `docker compose up`, rồi chờ tới khi
+  bảng đọc được cả 4 node và chuỗi vượt độ cao 5.
 
 ---
 
@@ -715,6 +734,60 @@ CI (`.github/workflows/ci.yml`), chạy trên mọi pull request và mọi push 
 | --- | --- | --- |
 | Tính chung cuộc | Chuỗi dài nhất theo slot; khối có thể bị nhánh dài hơn thay thế. | Một lớp BFT (ví dụ kiểu Tendermint hay HotStuff) hoặc cơ chế chung cuộc phủ lên chuỗi slot. |
 | Bảo mật mạng | TCP trần, không xác thực. | Truyền tải mã hóa và xác thực (ví dụ Noise), chấm điểm và cấm peer, khám phá peer, phát hiện và lưu bằng chứng equivocation. |
-| Lưu trữ | Trong bộ nhớ; mỗi khối một trạng thái đầy đủ. | Lưu khối và trạng thái bền vững (ví dụ RocksDB hoặc sled), khởi động lại từ đĩa, cắt tỉa nhánh phụ và trạng thái cũ. |
+| Lưu trữ | Khối chính tắc lưu thành một tệp JSON mỗi độ cao với `--data-dir`; trạng thái dựng lại bằng cách nhập lại các khối. Trong bộ nhớ, mỗi khối một trạng thái đầy đủ. | Kho lưu trữ thật (ví dụ RocksDB hoặc sled) với ảnh chụp trạng thái; cắt tỉa nhánh phụ và trạng thái cũ. |
 | Quản trị | Ba loại hành động; đa số đơn giản. | Thêm tham số (kích thước khối, độ dài slot ở ranh giới epoch), ngưỡng khác nhau cho từng hành động. |
 | Đánh giá tác tử | Một kịch bản mô phỏng. | Chạy mô phỏng trên nhiều seed và kịch bản lỗi để chấm điểm các tổ hợp tác tử và `Policy`. |
+| Bảng vận hành | Chỉ đọc, không đăng nhập, chỉ mở trên `127.0.0.1`. | SSO và vai trò trước read API; đường ký ActionToken (ARCH-BASELINE-002 mục 6.2, 6.3). |
+
+---
+
+## 12. Bảng vận hành và cụm Docker
+
+Bảng vận hành (`python/agentnet/console`) là giao diện của người vận hành theo
+mục 17 của ARCH-BASELINE-002, áp vào những gì node hiện có. Nó **chỉ đọc**:
+
+```mermaid
+flowchart LR
+    subgraph Docker["mạng Docker chain"]
+        N0[node-0 v0] --- N1[node-1 v1] --- N2[node-2 v2] --- F[follower]
+        N0 --- N2
+        N0 --- F
+        N1 --- F
+    end
+    C[console: Collector] -- "get_metrics, get_node_info, get_blocks (TCP, trước hello)" --> N0 & N1 & N2 & F
+    C -- "chính sách + agent, chế độ tư vấn" --> P[đề xuất, sự cố, nhật ký]
+    U[Trình duyệt 127.0.0.1:8080] -- "GET /api/v1/*" --> C
+```
+
+- **Đường đọc:** `Collector` đọc từng node mỗi 2 giây bằng ba yêu cầu chỉ đọc
+  của giao thức, chọn node tham chiếu là node có genesis theo đa số và độ cao lớn
+  nhất, rồi phục vụ `GET /api/v1/state`, `GET /api/v1/blocks`,
+  `GET /api/v1/blocks/{h}` và trang `/`. Các node được đọc song song; node trả lời
+  chậm không giữ các node khác lại, kết quả của nó được dùng ở lượt đọc sau.
+- **Không có đường ghi:** máy chủ HTTP chỉ có `GET` và `HEAD`; phương thức khác
+  trả 405. Console không giữ khóa. Agent chạy qua `Coordinator` với adapter luôn
+  từ chối `apply`, nên đề xuất chỉ được ghi lại cùng quyết định của `Policy`.
+  Nút ký duyệt bị khóa vì đường ActionToken chưa có trong node.
+- **Bộ phát hiện sự cố:** node không trả lời, chuỗi dừng (đỉnh cũ hơn 5 slot và
+  ít nhất 10 giây), node chậm hơn 5 khối, hai node khác hash ở cùng độ cao,
+  genesis khác, node không có peer, validator lỡ ít nhất 2 slot liên tiếp của mình (theo số đếm
+  của chính chuỗi, `missed_in_a_row`), mempool vượt 70% / 90%. Sự cố tự đóng khi
+  điều kiện hết; mọi lần mở, đóng và quyết định chính sách vào nhật ký kiểm toán
+  kèm `policy_version`.
+- **Khác với bản mẫu mục 17:** node hiện chạy PoA theo slot với luật chọn nhánh dài nhất và
+  phiếu quản trị trên chuỗi, chưa có DAG,
+  checkpoint PBFT, epoch, stake hay ActionToken. Console không vẽ dữ liệu giả cho
+  các phần đó mà ghi rõ là chưa có; block được hiển thị ở mức COMMITTED, không
+  bao giờ là hoàn tất.
+- **Quyết định còn mở (mục 17.3)** được để cấu hình hoặc ghi chú, không chốt ở
+  đây: số chữ ký (`CONSOLE_APPROVALS`, mặc định `2-of-3`, hiển thị "chưa chốt"),
+  slashing (không có), tự duyệt rủi ro thấp (luôn tắt), ADR cho read API.
+
+Chạy cụm: `docker compose up --build -d` rồi mở `http://127.0.0.1:8080`. Thử
+một validator ngừng: `docker compose stop node-2`; bảng báo node-2 không trả lời
+và, sau hai slot của nó, báo lỡ slot, trong khi node-0 và node-1 vẫn tạo khối
+ở slot của họ. Agent theo dõi hoạt động của bảng đề xuất loại node-2, và chính
+sách chặn đề xuất đó vì ba validator là mức tối thiểu.
+`docker compose start node-2` nạp lại khối từ volume của nó, đồng bộ phần còn
+thiếu, và các sự cố tự đóng. Khối được giữ qua `docker compose down`;
+`docker compose down -v` xoá volume và bắt đầu chuỗi mới.

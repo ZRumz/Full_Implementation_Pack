@@ -45,3 +45,20 @@ jobs:
         run: cargo build -p chain-node
       - run: pytest -q
       - run: python -m agentnet.sim --ticks 30
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the node and console images
+        run: docker compose build
+      - name: Start three validators, a follower and the console
+        run: docker compose up -d
+      - name: Wait until the console reads every node
+        run: python3 docker/smoke.py
+      - name: Show logs
+        if: failure()
+        run: docker compose logs --tail 100
+      - name: Stop
+        if: always()
+        run: docker compose down

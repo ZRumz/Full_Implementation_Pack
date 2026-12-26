@@ -203,3 +203,173 @@ async fn clients_can_read_and_submit_but_not_gossip_before_hello() {
     assert!(read_message(&mut s).await.is_err());
     assert_eq!(a.metrics().mempool_size, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_info_and_blocks_without_handshake() {
+    let g = genesis(1);
+    let a = start(&g, Some(0), vec![]).await;
+    let b = start(&g, None, vec![a.local_addr()]).await;
+    wait_for("peers", || a.peer_count() == 1 && b.peer_count() == 1).await;
+
+    let mut s = TcpStream::connect(a.local_addr()).await.unwrap();
+    write_message(&mut s, &Message::GetNodeInfo).await.unwrap();
+    assert!(matches!(
+        read_message(&mut s).await.unwrap(),
+        Message::Hello { .. }
+    ));
+    match read_message(&mut s).await.unwrap() {
+        Message::NodeInfo { info } => {
+            // a client that never said hello learns how many peers there
+            // are, not where they are
+            let json = serde_json::to_string(&info).unwrap();
+            assert!(!json.contains("127.0.0.1"), "{json}");
+            assert_eq!(info.validator, Some(key(0).address()));
+            assert_eq!(info.peer_count, 1);
+            assert_eq!(info.slot_ms, SLOT_MS);
+            assert_eq!(info.genesis, a.with_chain(|ch| ch.genesis_hash()));
+        }
+        other => panic!("expected node info, got {other:?}"),
+    }
+    // the monitoring connection did not join as a peer
+    assert_eq!(a.peer_count(), 1);
+    assert_eq!(b.info().validator, None);
+
+    write_message(&mut s, &Message::GetBlocks { from: 0, limit: 2 })
+        .await
+        .unwrap();
+    match read_message(&mut s).await.unwrap() {
+        Message::Blocks { blocks } => {
+            assert!(!blocks.is_empty() && blocks.len() <= 2);
+            assert_eq!(blocks[0].header.height, 0);
+        }
+        other => panic!("expected blocks, got {other:?}"),
+    }
+    assert_eq!(a.peer_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_given_by_host_name_connect() {
+    let g = genesis(1);
+    let a = start(&g, None, vec![]).await;
+    let mut cfg = NodeConfig::new(any_port(), g.clone());
+    cfg.peer_hosts = vec![format!("localhost:{}", a.local_addr().port())];
+    let b = Node::start(cfg).await.unwrap();
+    wait_for("peer by name", || {
+        a.peer_count() == 1 && b.peer_count() == 1
+    })
+    .await;
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "agentnet-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// A node that keeps its blocks in `dir`.
+async fn start_with_dir(
+    g: &GenesisConfig,
+    validator: Option<usize>,
+    peers: Vec<SocketAddr>,
+    dir: &std::path::Path,
+) -> anyhow::Result<Node> {
+    let mut cfg = NodeConfig::new(any_port(), g.clone());
+    cfg.peers = peers;
+    cfg.validator = validator.map(key);
+    cfg.data_dir = Some(dir.to_path_buf());
+    Node::start(cfg).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_node_keeps_its_blocks() {
+    let g = genesis(1);
+    let dir = temp_dir("restart");
+
+    let node = start_with_dir(&g, Some(0), vec![], &dir).await.unwrap();
+    wait_for("height 5", || node.height() >= 5).await;
+    drop(node);
+    sleep(Duration::from_millis(100)).await;
+
+    // starts again without a key: whatever it has came from disk
+    let again = start_with_dir(&g, None, vec![], &dir).await.unwrap();
+    assert!(
+        again.height() >= 5,
+        "height after restart: {}",
+        again.height()
+    );
+    drop(again);
+
+    // a directory from another chain is refused with a clear message
+    let mut other = g.clone();
+    other.allocations.push((bob(), 1));
+    let err = start_with_dir(&other, None, vec![], &dir)
+        .await
+        .err()
+        .expect("other genesis refused");
+    assert!(err.to_string().contains("down -v"), "{err}");
+
+    // a damaged file stops the load there; earlier blocks are kept
+    std::fs::write(dir.join("blocks").join("3.json"), b"not json").unwrap();
+    let damaged = start_with_dir(&g, None, vec![], &dir).await.unwrap();
+    assert_eq!(damaged.height(), 2);
+    assert!(!dir.join("blocks").join("4.json").exists());
+    drop(damaged);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_validator_restarted_from_disk_catches_up() {
+    let g = genesis(3);
+    let dir = temp_dir("rejoin");
+    let a = start(&g, Some(0), vec![]).await;
+    let b = start(&g, Some(1), vec![a.local_addr()]).await;
+    let c = start_with_dir(&g, Some(2), vec![a.local_addr(), b.local_addr()], &dir)
+        .await
+        .unwrap();
+    wait_for("height 4", || c.height() >= 4).await;
+    drop(c);
+
+    // the others go on without v2, then v2 comes back from its directory
+    let target = a.height() + 8;
+    wait_for("progress without v2", || a.height() >= target).await;
+    let c = start_with_dir(&g, Some(2), vec![a.local_addr(), b.local_addr()], &dir)
+        .await
+        .unwrap();
+    assert!(c.height() >= 4, "nothing was loaded from disk");
+    wait_for("v2 caught up", || c.height() >= target).await;
+    assert_same_chain(&[&a, &c], target);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reorg_rewrites_the_stored_blocks() {
+    let g = genesis(2);
+    let dir = temp_dir("reorg");
+    let a = start_with_dir(&g, Some(0), vec![], &dir).await.unwrap();
+    let b = start(&g, Some(1), vec![]).await;
+    // apart, each builds its own branch; then they meet and one branch wins
+    wait_for("both branches grow", || a.height() >= 4 && b.height() >= 4).await;
+    a.connect(b.local_addr());
+    wait_for("same tip", || {
+        let (ta, tb) = (a.metrics(), b.metrics());
+        ta.height > 8 && ta.height == tb.height && ta.tip_hash == tb.tip_hash
+    })
+    .await;
+    drop(a);
+    sleep(Duration::from_millis(100)).await;
+
+    // what is on disk is the branch both nodes settled on
+    let again = start_with_dir(&g, None, vec![], &dir).await.unwrap();
+    let h = again.height();
+    assert!(h > 8, "height after restart: {h}");
+    assert_same_chain(&[&again, &b], h);
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
