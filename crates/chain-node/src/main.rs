@@ -4,10 +4,13 @@
 //! safe for local testing: anyone who knows a label can sign with it.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use chain_core::{GenesisConfig, Keypair};
+use chain_core::consensus::ValidatorSet;
+use chain_core::{Address, GenesisConfig, Hash, Keypair};
+use chain_node::dagnet::{DagNet, RoundStore, ROUND_EVERY};
 use chain_node::{Node, NodeConfig};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -38,12 +41,30 @@ struct Args {
     slot_ms: u64,
     #[arg(long, default_value_t = 1)]
     fee_floor: u64,
-    /// Keep blocks in this directory so a restart resumes from them.
+    /// Keep blocks in this directory so a restart resumes from them. The DAG
+    /// round counter is kept here too.
     #[arg(long)]
-    data_dir: Option<std::path::PathBuf>,
+    data_dir: Option<PathBuf>,
     /// Seconds between metrics log lines; 0 turns them off.
     #[arg(long, default_value_t = 10)]
     metrics_every: u64,
+    /// Also run DAG gossip and checkpoint finality beside the PoA chain. PoA
+    /// still makes every block; the DAG only orders and finalizes checkpoints.
+    /// Needs --key, and every validator must run with it.
+    #[arg(long)]
+    dag: bool,
+    /// Address the DAG gossip listens on.
+    #[arg(long, default_value = "127.0.0.1:7100")]
+    dag_listen: SocketAddr,
+    /// Another validator's DAG endpoint as LABEL=HOST:PORT; repeat for each.
+    #[arg(long = "dag-peer")]
+    dag_peers: Vec<String>,
+}
+
+/// The DAG side of a node: the gossip endpoint and where its round counter is kept.
+struct DagRunner {
+    net: DagNet,
+    store: Option<RoundStore>,
 }
 
 #[tokio::main]
@@ -58,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
             bail!("--key {k} is not in --validators");
         }
     }
-    let validators = args
+    let validators: Vec<Address> = args
         .validators
         .iter()
         .map(|l| Keypair::insecure_from_label(l).address())
@@ -74,37 +95,115 @@ async fn main() -> anyhow::Result<()> {
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut genesis = GenesisConfig::new(validators, allocations);
+    let mut genesis = GenesisConfig::new(validators.clone(), allocations);
     genesis.fee_floor = args.fee_floor;
     genesis.slot_ms = args.slot_ms;
 
+    let data_dir = args.data_dir.clone();
     let mut cfg = NodeConfig::new(args.listen, genesis);
     cfg.peer_hosts = args.peers;
     cfg.validator = args.key.as_deref().map(Keypair::insecure_from_label);
     cfg.data_dir = args.data_dir;
     let node = Node::start(cfg).await?;
 
-    if args.metrics_every > 0 {
-        let mut tick = tokio::time::interval(Duration::from_secs(args.metrics_every));
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {
-                    let m = node.metrics();
+    let dag = if args.dag {
+        let key = args.key.as_deref().context("--dag needs --key: only validators take part in DAG gossip")?;
+        Some(start_dag(args.dag_listen, &args.dag_peers, key, validators, data_dir.as_deref()).await?)
+    } else {
+        None
+    };
+
+    let mut status = tokio::time::interval(Duration::from_secs(args.metrics_every.max(1)));
+    let mut round = tokio::time::interval(ROUND_EVERY);
+    loop {
+        tokio::select! {
+            _ = status.tick(), if args.metrics_every > 0 => {
+                let m = node.metrics();
+                tracing::info!(
+                    height = m.height,
+                    peers = node.peer_count(),
+                    validators = m.validators.len(),
+                    fee_floor = m.fee_floor,
+                    mempool = m.mempool_size,
+                    proposals = m.pending_proposals.len(),
+                    "status"
+                );
+                if let Some(d) = &dag {
                     tracing::info!(
-                        height = m.height,
-                        peers = node.peer_count(),
-                        validators = m.validators.len(),
-                        fee_floor = m.fee_floor,
-                        mempool = m.mempool_size,
-                        proposals = m.pending_proposals.len(),
-                        "status"
+                        round = d.net.next_round(),
+                        final_height = d.net.with_node(|n| n.final_height()),
+                        connected = d.net.connected(),
+                        dropped_full = d.net.dropped_full(),
+                        dropped_offline = d.net.dropped_offline(),
+                        equivocations = d.net.with_node(|n| n.dag().evidence().len()),
+                        "dag"
                     );
                 }
-                _ = shutdown_signal() => break,
             }
+            _ = round.tick(), if dag.is_some() => {
+                if let Some(d) = &dag {
+                    if let Err(e) = dag_step(d, &node) {
+                        tracing::error!(error = %e, "dag round not proposed");
+                    }
+                }
+            }
+            _ = shutdown_signal() => break,
         }
-    } else {
-        shutdown_signal().await;
+    }
+    Ok(())
+}
+
+/// Starts DAG gossip, dials the other validators and resumes the round
+/// counter from `data_dir`. Without `data_dir` the counter starts at 0 on
+/// every start, and a restarted validator may sign a round it signed before.
+async fn start_dag(
+    listen: SocketAddr,
+    peers: &[String],
+    key: &str,
+    validators: Vec<Address>,
+    data_dir: Option<&Path>,
+) -> anyhow::Result<DagRunner> {
+    let set = ValidatorSet::new(validators)?;
+    let net = DagNet::bind(Keypair::insecure_from_label(key), set, listen).await?;
+    // restore before any peer is dialed, so no live vertex can arrive first
+    let store = match data_dir {
+        Some(dir) => {
+            let restored = net.restore_from(dir)?;
+            tracing::info!(restored, "dag vertices restored from disk");
+            let store = RoundStore::open(dir);
+            net.resume_at(store.load()?);
+            Some(store)
+        }
+        None => {
+            tracing::warn!("--dag without --data-dir: the DAG and the round counter are not kept across restarts");
+            None
+        }
+    };
+    for spec in peers {
+        let (label, hostport) = spec.split_once('=').context("--dag-peer must be LABEL=HOST:PORT")?;
+        let addr = tokio::net::lookup_host(hostport)
+            .await
+            .with_context(|| format!("resolving {hostport}"))?
+            .next()
+            .with_context(|| format!("{hostport} has no address"))?;
+        net.add_peer(Keypair::insecure_from_label(label).address(), addr)?;
+    }
+    tracing::info!(listen = %net.local_addr(), round = net.next_round(), "dag gossip started");
+    Ok(DagRunner { net, store })
+}
+
+/// One DAG step. The payload is this node's view of the PoA chain tip, so
+/// finalized checkpoints show which tip each validator had.
+fn dag_step(dag: &DagRunner, node: &Node) -> anyhow::Result<()> {
+    let m = node.metrics();
+    let payload = Hash::digest(&[&m.height.to_be_bytes()[..], &m.tip_hash.0[..]].concat());
+    let store = dag.store.as_ref();
+    let proposed = dag.net.step(payload, |next| match store {
+        Some(s) => s.save(next),
+        None => Ok(()),
+    })?;
+    if let Some(r) = proposed {
+        tracing::debug!(round = r, "dag round proposed");
     }
     Ok(())
 }

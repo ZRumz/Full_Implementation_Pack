@@ -1,0 +1,91 @@
+# Four validators running DAG gossip and checkpoint finality beside PoA.
+#
+# This file is its own compose project. It shares nothing with the running
+# clusters: its own project name (agentnet-dag), its own network (subnet
+# 172.30.40.0/24) and its own volumes. Do not add these services to
+# docker-compose.yml, and do not run it with the other projects' names.
+#
+#   docker compose -p agentnet-dag -f docker-compose.dag.yml config          # check
+#   docker compose -p agentnet-dag -f docker-compose.dag.yml up -d --build   # build and start the four
+#   docker compose -p agentnet-dag -f docker-compose.dag.yml stop dag2       # stop one
+#   docker compose -p agentnet-dag -f docker-compose.dag.yml start dag2      # bring it back
+#   docker compose -p agentnet-dag -f docker-compose.dag.yml logs -f dag2    # watch it
+#   docker compose -p agentnet-dag -f docker-compose.dag.yml down -v         # remove this project only
+#
+# Labels are dev keys (see `Keypair::insecure_from_label`): anyone who can
+# reach this network can sign as these validators. Local testing only.
+#
+# DAG peers use fixed addresses so a restarted container keeps its peers.
+# `--data-dir /data` keeps the DAG round counter; without it a restarted
+# validator could sign a round twice.
+
+x-dag: &dag
+  build:
+    context: .
+    dockerfile: docker/node.Dockerfile
+  image: agentnet-node:dag
+  restart: unless-stopped
+  environment:
+    RUST_LOG: info
+
+services:
+  dag0:
+    <<: *dag
+    networks:
+      dag-net:
+        ipv4_address: 172.30.40.10
+    command: ["--listen", "0.0.0.0:7000", "--validators", "dag0,dag1,dag2,dag3", "--key", "dag0",
+              "--data-dir", "/data", "--peer", "dag1:7000", "--peer", "dag2:7000", "--peer", "dag3:7000",
+              "--dag", "--dag-listen", "0.0.0.0:7100",
+              "--dag-peer", "dag1=172.30.40.11:7100", "--dag-peer", "dag2=172.30.40.12:7100",
+              "--dag-peer", "dag3=172.30.40.13:7100"]
+    volumes: ["dag0-data:/data"]
+
+  dag1:
+    <<: *dag
+    networks:
+      dag-net:
+        ipv4_address: 172.30.40.11
+    command: ["--listen", "0.0.0.0:7000", "--validators", "dag0,dag1,dag2,dag3", "--key", "dag1",
+              "--data-dir", "/data", "--peer", "dag0:7000", "--peer", "dag2:7000", "--peer", "dag3:7000",
+              "--dag", "--dag-listen", "0.0.0.0:7100",
+              "--dag-peer", "dag0=172.30.40.10:7100", "--dag-peer", "dag2=172.30.40.12:7100",
+              "--dag-peer", "dag3=172.30.40.13:7100"]
+    volumes: ["dag1-data:/data"]
+
+  dag2:
+    <<: *dag
+    networks:
+      dag-net:
+        ipv4_address: 172.30.40.12
+    command: ["--listen", "0.0.0.0:7000", "--validators", "dag0,dag1,dag2,dag3", "--key", "dag2",
+              "--data-dir", "/data", "--peer", "dag0:7000", "--peer", "dag1:7000", "--peer", "dag3:7000",
+              "--dag", "--dag-listen", "0.0.0.0:7100",
+              "--dag-peer", "dag0=172.30.40.10:7100", "--dag-peer", "dag1=172.30.40.11:7100",
+              "--dag-peer", "dag3=172.30.40.13:7100"]
+    volumes: ["dag2-data:/data"]
+
+  dag3:
+    <<: *dag
+    networks:
+      dag-net:
+        ipv4_address: 172.30.40.13
+    command: ["--listen", "0.0.0.0:7000", "--validators", "dag0,dag1,dag2,dag3", "--key", "dag3",
+              "--data-dir", "/data", "--peer", "dag0:7000", "--peer", "dag1:7000", "--peer", "dag2:7000",
+              "--dag", "--dag-listen", "0.0.0.0:7100",
+              "--dag-peer", "dag0=172.30.40.10:7100", "--dag-peer", "dag1=172.30.40.11:7100",
+              "--dag-peer", "dag2=172.30.40.12:7100"]
+    volumes: ["dag3-data:/data"]
+
+networks:
+  dag-net:
+    name: agentnet-dag-net
+    ipam:
+      config:
+        - subnet: 172.30.40.0/24
+
+volumes:
+  dag0-data:
+  dag1-data:
+  dag2-data:
+  dag3-data:
