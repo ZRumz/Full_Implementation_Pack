@@ -365,11 +365,16 @@ function vIncidents(){
    <dl class="kv" style="margin-bottom:14px"><dt>Bộ phát hiện</dt><dd><code>${esc(i.detector)}</code></dd><dt>Mức</dt><dd>SEV${i.severity}</dd><dt>Mở lúc</dt><dd>${stamp(i.opened_ms)}</dd><dt>Đóng lúc</dt><dd>${stamp(i.resolved_ms)}</dd><dt>Đề xuất liên quan</dt><dd>${i.proposal?`<a href="#agents">${esc(i.proposal)}</a>`:'Không có'}</dd></dl>
    <ul class="tl">${i.timeline.map(e=>`<li><time>${clock(e.t)}</time>${esc(e.text)}</li>`).join('')}</ul>`:'<p class="mute">Chọn một sự cố.</p>';
 }
+let blkSeq=0;
 async function loadBlocks(){
+  // Only the newest request may draw, so a slow earlier answer cannot
+  // replace a later one.
+  const seq=++blkSeq;
   try{
     const qs=UI.before!=null?`?before=${UI.before}&limit=20`:'?limit=20';
-    UI.page=await getJSON('api/v1/blocks'+qs);drawBlocks();
-  }catch(e){$('blkT').innerHTML=`<tr><td colspan="7" class="empty">Không đọc được block: ${esc(e.message)}</td></tr>`}
+    const page=await getJSON('api/v1/blocks'+qs);if(seq!==blkSeq)return;
+    UI.page=page;drawBlocks();
+  }catch(e){if(seq!==blkSeq)return;$('blkT').innerHTML=`<tr><td colspan="7" class="empty">Không đọc được block: ${esc(e.message)}</td></tr>`}
 }
 // Digits up to the chain's height are a height; anything else is searched as
 // a hash prefix or a node name, since a hash can start with digits only.
@@ -421,7 +426,7 @@ $('dlgX').onclick=()=>$('dlg').close();
 $('pgP').onclick=()=>{const b=UI.page?.blocks;if(b?.length){UI.before=b[b.length-1].height;loadBlocks()}};
 $('pgN').onclick=()=>{const b=UI.page?.blocks;if(b?.length){const nb=b[0].height+21;UI.before=nb>UI.page.height?null:nb;loadBlocks()}};
 $('bTop').onclick=()=>{UI.before=null;UI.q='';$('q').value='';loadBlocks()};
-$('q').addEventListener('input',e=>{UI.q=e.target.value;const v=UI.q.trim();if(isHeight(v)){UI.before=+v+1;loadBlocks()}else drawBlocks()});
+$('q').addEventListener('input',e=>{UI.q=e.target.value;const v=UI.q.trim();clearTimeout(UI.qTimer);if(isHeight(v)){UI.before=+v+1;UI.qTimer=setTimeout(loadBlocks,250)}else drawBlocks()});
 $('bPause').onclick=()=>{UI.paused=!UI.paused;$('bPause').setAttribute('aria-pressed',UI.paused);$('bPauseT').textContent=UI.paused?'Tiếp tục':'Tạm dừng';if(!UI.paused)refresh()};
 let gk=0;
 addEventListener('keydown',e=>{
