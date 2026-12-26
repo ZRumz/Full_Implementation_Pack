@@ -159,6 +159,9 @@ class ActionTokenBook:
     def audit_log(self) -> tuple[AuditEntry, ...]:
         return tuple(self._audit)
 
+    def tokens(self) -> tuple[ActionToken, ...]:
+        return tuple(self._tokens.values())
+
     # ----- commands ------------------------------------------------------
 
     def propose(self, intent: Intent, requester: Principal, epoch: int) -> ActionToken:
@@ -247,7 +250,7 @@ class ActionTokenBook:
         if self.path is None:
             return
         data = {
-            "tokens": [_token_to_dict(t) for t in self._tokens.values()],
+            "tokens": [token_to_dict(t) for t in self._tokens.values()],
             "audit": [vars(e) for e in self._audit],
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,7 +269,7 @@ class ActionTokenBook:
         self._audit = [AuditEntry(**e) for e in data["audit"]]
 
 
-def _token_to_dict(t: ActionToken) -> dict[str, Any]:
+def token_to_dict(t: ActionToken) -> dict[str, Any]:
     intent = vars(t.intent).copy()
     intent["allowed_actions"] = list(t.intent.allowed_actions)
     return {

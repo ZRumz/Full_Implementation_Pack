@@ -780,7 +780,9 @@ flowchart LR
   recorded with the `Policy` decision. The sign buttons are disabled because
   the ActionToken path does not exist in the node yet. The modules
   `agentnet.action_token`, `agentnet.rbap` and `agentnet.risk` exist in the
-  console code but are not attached to any route or to the node.
+  console code. `GET /api/v1/action-tokens` reads the list and audit log through
+  RBAP, but with no sign-in it answers 403 to every request. There is no write
+  path, and the modules are not connected to the node.
 - **Incident detectors:** node unreachable, chain stalled (tip older than 5
   slots and at least 10 seconds), a node more than 5 blocks behind, two nodes
   with different hashes at the same height, a different genesis, a node with

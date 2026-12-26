@@ -16,13 +16,16 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from agentnet.action_token import ActionTokenBook, token_to_dict
 from agentnet.console.state import Collector, block_detail, summarize_block
+from agentnet.rbap import Permission, Principal
 
 log = logging.getLogger(__name__)
 
@@ -44,12 +47,30 @@ def _page() -> bytes:
     return resources.files("agentnet.console").joinpath("static/index.html").read_bytes()
 
 
+PrincipalResolver = Callable[[BaseHTTPRequestHandler], Principal | None]
+
+
+def _no_principal(_handler: BaseHTTPRequestHandler) -> Principal | None:
+    """Default: nobody is signed in, because no sign-in exists yet (SSO is
+    missing). Every role-checked route therefore answers 403."""
+    return None
+
+
 class ConsoleServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, addr: tuple[str, int], collector: Collector) -> None:
+    def __init__(
+        self,
+        addr: tuple[str, int],
+        collector: Collector,
+        *,
+        tokens: ActionTokenBook | None = None,
+        resolve_principal: PrincipalResolver = _no_principal,
+    ) -> None:
         self.collector = collector
         self.page = _page()
+        self.tokens = tokens
+        self.resolve_principal = resolve_principal
         super().__init__(addr, _Handler)
 
 
@@ -90,6 +111,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._blocks(q, head)
             elif m := re.fullmatch(r"/api/v1/blocks/(\d+)", path):
                 self._block(int(m.group(1)), head)
+            elif path == "/api/v1/action-tokens":
+                self._action_tokens(head)
             else:
                 self._send(HTTPStatus.NOT_FOUND, {"error": "not found"}, head=head)
         except _NodeError as e:
@@ -135,6 +158,32 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.NOT_FOUND, {"error": "no such block"}, head=head)
             return
         self._send(HTTPStatus.OK, block_detail(blocks[0]), head=head)
+
+    def _action_tokens(self, head: bool) -> None:
+        """Read-only list of ActionTokens and their audit log. Needs the READ
+        permission (RBAP). With no principal resolved, it answers 403."""
+        principal = self.server.resolve_principal(self)
+        if principal is None:
+            self._send(
+                HTTPStatus.FORBIDDEN,
+                {"error": "sign-in is not configured; no principal to check"},
+                head=head,
+            )
+            return
+        if not principal.can(Permission.READ):
+            self._send(HTTPStatus.FORBIDDEN, {"error": "missing permission: read"}, head=head)
+            return
+        book = self.server.tokens
+        tokens = book.tokens() if book else ()
+        audit = book.audit_log() if book else ()
+        self._send(
+            HTTPStatus.OK,
+            {
+                "tokens": [token_to_dict(t) for t in tokens],
+                "audit": [vars(e) for e in audit],
+            },
+            head=head,
+        )
 
     def _send(
         self,

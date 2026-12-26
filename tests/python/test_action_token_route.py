@@ -1,0 +1,120 @@
+"""The read-only ActionToken route: RBAP gates it, and nothing can write through it."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+
+import pytest
+from test_console import _cluster
+
+from agentnet.action_token import ActionTokenBook, Intent
+from agentnet.console.server import ConsoleServer
+from agentnet.rbap import Principal, Role
+
+REQ = Principal("alice", frozenset({Role.REQUESTER}))
+VIEWER = Principal("vic", frozenset({Role.VIEWER}))
+NOBODY = Principal("nobody", frozenset())
+
+
+def _book() -> ActionTokenBook:
+    book = ActionTokenBook()
+    intent = Intent(
+        agent_id="agent-1",
+        subject_tx_hash="ab" * 32,
+        chain_id="devnet-1",
+        allowed_actions=("set_fee_floor",),
+        max_value=500,
+        nonce=1,
+        policy_version="p1",
+        issued_epoch=1,
+        expires_epoch=10,
+    )
+    book.propose(intent, REQ, epoch=2)
+    return book
+
+
+def _serve(**kwargs: object) -> Iterator[str]:
+    c, _ = _cluster()
+    c.poll()
+    srv = ConsoleServer(("127.0.0.1", 0), c, **kwargs)  # type: ignore[arg-type]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.fixture
+def unsigned_in() -> Iterator[str]:
+    """Default: no sign-in configured, so every request is refused."""
+    yield from _serve(tokens=_book())
+
+
+def _status(url: str, method: str = "GET") -> tuple[int, dict[str, object]]:
+    req = urllib.request.Request(url, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def test_no_sign_in_means_403(unsigned_in: str) -> None:
+    code, body = _status(f"{unsigned_in}/api/v1/action-tokens")
+    assert code == 403
+    assert "sign-in" in str(body["error"])
+    assert "tokens" not in body
+
+
+def test_principal_without_read_gets_403() -> None:
+    gen = _serve(tokens=_book(), resolve_principal=lambda _h: NOBODY)
+    base = next(gen)
+    try:
+        code, body = _status(f"{base}/api/v1/action-tokens")
+        assert code == 403
+        assert "read" in str(body["error"])
+    finally:
+        gen.close()
+
+
+def test_viewer_reads_tokens_and_audit() -> None:
+    gen = _serve(tokens=_book(), resolve_principal=lambda _h: VIEWER)
+    base = next(gen)
+    try:
+        code, body = _status(f"{base}/api/v1/action-tokens")
+        assert code == 200
+        tokens = body["tokens"]
+        assert isinstance(tokens, list) and len(tokens) == 1
+        assert tokens[0]["status"] == "pending"
+        assert tokens[0]["requester_id"] == "alice"
+        audit = body["audit"]
+        assert isinstance(audit, list) and audit[0]["kind"] == "proposed"
+    finally:
+        gen.close()
+
+
+def test_no_book_returns_empty_lists() -> None:
+    gen = _serve(resolve_principal=lambda _h: VIEWER)
+    base = next(gen)
+    try:
+        code, body = _status(f"{base}/api/v1/action-tokens")
+        assert code == 200
+        assert body == {"tokens": [], "audit": []}
+    finally:
+        gen.close()
+
+
+def test_route_refuses_every_write() -> None:
+    gen = _serve(tokens=_book(), resolve_principal=lambda _h: VIEWER)
+    base = next(gen)
+    try:
+        for method in ("POST", "PUT", "DELETE"):
+            code, _ = _status(f"{base}/api/v1/action-tokens", method=method)
+            assert code == 405, method
+    finally:
+        gen.close()

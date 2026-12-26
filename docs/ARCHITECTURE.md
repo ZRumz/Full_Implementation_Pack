@@ -769,7 +769,9 @@ flowchart LR
   từ chối `apply`, nên đề xuất chỉ được ghi lại cùng quyết định của `Policy`.
   Nút ký duyệt bị khóa vì đường ActionToken chưa có trong node. Module
   `agentnet.action_token`, `agentnet.rbap` và `agentnet.risk` đã có trong mã
-  console nhưng chưa gắn vào route nào và chưa nối với node.
+  console. `GET /api/v1/action-tokens` đọc danh sách và nhật ký qua RBAP, nhưng
+  không có đăng nhập nên hiện trả 403 cho mọi yêu cầu. Chưa có đường ghi, và các
+  module chưa nối với node.
 - **Bộ phát hiện sự cố:** node không trả lời, chuỗi dừng (đỉnh cũ hơn 5 slot và
   ít nhất 10 giây), node chậm hơn 5 khối, hai node khác hash ở cùng độ cao,
   genesis khác, node không có peer, validator lỡ ít nhất 2 slot liên tiếp của mình (theo số đếm
