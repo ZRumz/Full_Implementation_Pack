@@ -746,7 +746,7 @@ CI (`.github/workflows/ci.yml`), run on every pull request and every push to `ma
 | Storage | Canonical blocks as one JSON file per height with `--data-dir`; state is rebuilt by replaying them. One full state per block in memory. | A real store (for example RocksDB or sled) with state snapshots; prune old side branches and states. |
 | Governance | Three action kinds; simple majority. | More parameters (block size, slot length at an epoch boundary), different thresholds per action. |
 | Agent evaluation | One simulation scenario. | Run the simulation across many seeds and fault scenarios to score combinations of agents and `Policy`. |
-| Operator console | Read-only, no login, published on `127.0.0.1` only. | SSO and roles in front of the read API; the ActionToken signing path (ARCH-BASELINE-002 sections 6.2, 6.3). |
+| Operator console | Read-only, no login, published on `127.0.0.1` only. `sso.py` trusts the user header only from listed proxies and takes roles from an explicit file; no proxy or IdP is set up yet. | SSO and roles in front of the read API; the ActionToken signing path (ARCH-BASELINE-002 sections 6.2, 6.3). |
 
 ---
 

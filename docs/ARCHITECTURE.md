@@ -737,7 +737,7 @@ CI (`.github/workflows/ci.yml`), chạy trên mọi pull request và mọi push 
 | Lưu trữ | Khối chính tắc lưu thành một tệp JSON mỗi độ cao với `--data-dir`; trạng thái dựng lại bằng cách nhập lại các khối. Trong bộ nhớ, mỗi khối một trạng thái đầy đủ. | Kho lưu trữ thật (ví dụ RocksDB hoặc sled) với ảnh chụp trạng thái; cắt tỉa nhánh phụ và trạng thái cũ. |
 | Quản trị | Ba loại hành động; đa số đơn giản. | Thêm tham số (kích thước khối, độ dài slot ở ranh giới epoch), ngưỡng khác nhau cho từng hành động. |
 | Đánh giá tác tử | Một kịch bản mô phỏng. | Chạy mô phỏng trên nhiều seed và kịch bản lỗi để chấm điểm các tổ hợp tác tử và `Policy`. |
-| Bảng vận hành | Chỉ đọc, không đăng nhập, chỉ mở trên `127.0.0.1`. | SSO và vai trò trước read API; đường ký ActionToken (ARCH-BASELINE-002 mục 6.2, 6.3). |
+| Bảng vận hành | Chỉ đọc, không đăng nhập, chỉ mở trên `127.0.0.1`. Đã có `sso.py`: tin header người dùng chỉ từ proxy khai báo, vai trò lấy từ file tường minh; chưa có proxy và IdP. | SSO và vai trò trước read API; đường ký ActionToken (ARCH-BASELINE-002 mục 6.2, 6.3). |
 
 ---
 

@@ -19,7 +19,13 @@ import threading
 from pathlib import Path
 
 from agentnet.action_token import ActionTokenBook
-from agentnet.console.server import ConsoleServer, poll_forever
+from agentnet.console.server import (
+    ConsoleServer,
+    PrincipalResolver,
+    _no_principal,
+    poll_forever,
+)
+from agentnet.console.sso import ProxyIdentity, load_roles
 from agentnet.console.state import (
     Approvals,
     Collector,
@@ -29,6 +35,22 @@ from agentnet.console.state import (
 )
 
 log = logging.getLogger("agentnet.console")
+
+
+def _build_resolver(p: argparse.ArgumentParser, args: argparse.Namespace) -> PrincipalResolver:
+    """Trusted proxies and a roles file come as a pair. Giving only one of them
+    is an error: it would look configured while granting nobody access."""
+    proxies = frozenset(x.strip() for x in args.trusted_proxies.split(",") if x.strip())
+    if not proxies and not args.roles_file:
+        return _no_principal
+    if not proxies or not args.roles_file:
+        p.error("--trusted-proxies and --roles-file must be given together")
+    try:
+        roles = load_roles(Path(args.roles_file))
+        return ProxyIdentity(proxies, roles, args.user_header)
+    except (OSError, ValueError) as e:
+        p.error(f"roles file: {e}")
+    raise AssertionError("unreachable")  # p.error exits
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,6 +78,24 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="JSON file where the ActionToken book is kept (default: off). A corrupt file "
         "stops the console at startup rather than starting with an empty book",
+    )
+    p.add_argument(
+        "--trusted-proxies",
+        default=os.environ.get("CONSOLE_TRUSTED_PROXIES", ""),
+        metavar="IP[,IP...]",
+        help="addresses of the SSO reverse proxy; only their requests may carry the user "
+        "header (default: none, so every role-checked route answers 403)",
+    )
+    p.add_argument(
+        "--roles-file",
+        default=os.environ.get("CONSOLE_ROLES_FILE", ""),
+        metavar="FILE",
+        help='JSON object {"user": ["viewer" | "requester" | "approver"]}',
+    )
+    p.add_argument(
+        "--user-header",
+        default=os.environ.get("CONSOLE_USER_HEADER", "X-Auth-User"),
+        help="header the proxy sets to the signed-in user (default: X-Auth-User)",
     )
     p.add_argument(
         "--check", action="store_true", help="read every node once, print the result and exit"
@@ -92,7 +132,10 @@ def main(argv: list[str] | None = None) -> int:
     poller = threading.Thread(target=poll_forever, args=(collector, stop), daemon=True)
     poller.start()
     book = ActionTokenBook(path=Path(args.action_tokens)) if args.action_tokens else None
-    server = ConsoleServer((host, int(port)), collector, tokens=book)
+    resolver = _build_resolver(p, args)
+    server = ConsoleServer(
+        (host, int(port)), collector, tokens=book, resolve_principal=resolver
+    )
     log.info("console on http://%s:%s (read-only)", host, port)
     try:
         server.serve_forever()

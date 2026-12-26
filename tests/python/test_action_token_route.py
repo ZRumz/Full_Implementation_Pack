@@ -127,3 +127,68 @@ def test_corrupt_book_file_fails_loudly(tmp_path: pathlib.Path) -> None:
     bad.write_text("{not json", encoding="utf-8")
     with pytest.raises(ValueError):
         ActionTokenBook(path=bad)
+
+
+# ---------- proxy identity (sso.py) --------------------------------------
+
+from agentnet.console.sso import ProxyIdentity, load_roles  # noqa: E402
+
+
+def _get_as(url: str, user: str | None) -> tuple[int, dict[str, object]]:
+    req = urllib.request.Request(url)
+    if user is not None:
+        req.add_header("X-Auth-User", user)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def test_header_from_trusted_proxy_grants_the_listed_role() -> None:
+    ident = ProxyIdentity(
+        frozenset({"127.0.0.1"}), {"vic": frozenset({Role.VIEWER})}
+    )
+    gen = _serve(tokens=_book(), resolve_principal=ident)
+    base = next(gen)
+    try:
+        code, _ = _get_as(f"{base}/api/v1/action-tokens", "vic")
+        assert code == 200
+        code, _ = _get_as(f"{base}/api/v1/action-tokens", "stranger")
+        assert code == 403  # not in the roles file
+        code, _ = _get_as(f"{base}/api/v1/action-tokens", None)
+        assert code == 403  # no header
+    finally:
+        gen.close()
+
+
+def test_header_from_an_untrusted_address_is_ignored() -> None:
+    ident = ProxyIdentity(frozenset({"10.9.9.9"}), {"vic": frozenset({Role.APPROVER})})
+    gen = _serve(tokens=_book(), resolve_principal=ident)
+    base = next(gen)
+    try:
+        code, _ = _get_as(f"{base}/api/v1/action-tokens", "vic")
+        assert code == 403  # the caller is 127.0.0.1, not a listed proxy
+    finally:
+        gen.close()
+
+
+def test_no_trusted_proxies_means_nobody_gets_in() -> None:
+    ident = ProxyIdentity(frozenset(), {"vic": frozenset({Role.APPROVER})})
+    gen = _serve(tokens=_book(), resolve_principal=ident)
+    base = next(gen)
+    try:
+        code, _ = _get_as(f"{base}/api/v1/action-tokens", "vic")
+        assert code == 403
+    finally:
+        gen.close()
+
+
+def test_roles_file_rejects_unknown_roles(tmp_path: pathlib.Path) -> None:
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"ana": ["approver"]}), encoding="utf-8")
+    assert load_roles(good) == {"ana": frozenset({Role.APPROVER})}
+    typo = tmp_path / "typo.json"
+    typo.write_text(json.dumps({"ana": ["aproover"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown role"):
+        load_roles(typo)

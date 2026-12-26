@@ -427,7 +427,7 @@ function vInfra(){
     ['State: trie, receipts, snapshot','ok','core/storage (state_trie, multi_trie, snapshot, mmr); rust/chain-storage, chain-canonical'],
     ['Vận hành: metrics, chaos, DR, upgrade','ok','observability/, harness/chaos.py, upgrade/auto_updater.py; rust/chain-audit'],
     ['agentnet.console','ok','Bảng này: đọc node, phát hiện sự cố, API chỉ đọc'],
-    ['SSO cho console','w','Chưa có: console chỉ mở trên 127.0.0.1 (mục 17.2)']
+    ['SSO cho console','w','Chưa cấu hình: python/agentnet/console/sso.py chỉ tin header người dùng từ proxy đã khai báo. Chưa có proxy và IdP (mục 17.2)']
   ];
   $('layers').innerHTML=L.map(([k,s,t])=>`<li><span class="tag ${s}">${s==='ok'?'Có':'Chưa có'}</span><span class="grow"><b>${esc(k)}</b><br><span class="mute" style="font-size:14px">${esc(t)}</span></span></li>`).join('');
   $('caps').innerHTML=D.nodes.filter(x=>x.reachable&&x.mempool_capacity).map(x=>{const p=x.mempool_size/x.mempool_capacity*100;return`<div class="bar ${p>=70?'hot':''}"><span>${esc(x.name)}</span><span class="t"><i style="width:${Math.max(1,Math.min(100,p))}%"></i></span><b>${p.toFixed(p<1?1:0)}%</b></div>`}).join('')||'<p class="mute">Không đọc được node nào.</p>';
