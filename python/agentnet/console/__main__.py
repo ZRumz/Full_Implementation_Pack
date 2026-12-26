@@ -58,7 +58,8 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    spec = ",".join(args.node) or args.nodes or os.environ.get("CONSOLE_NODES", "")
+    given = [*args.node, *([args.nodes] if args.nodes else [])]
+    spec = ",".join(given) or os.environ.get("CONSOLE_NODES", "")
     if not spec.strip():
         p.error("no nodes: give --nodes, or set CONSOLE_NODES")
     try:

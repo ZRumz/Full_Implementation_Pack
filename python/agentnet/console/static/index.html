@@ -371,14 +371,17 @@ async function loadBlocks(){
     UI.page=await getJSON('api/v1/blocks'+qs);drawBlocks();
   }catch(e){$('blkT').innerHTML=`<tr><td colspan="7" class="empty">Không đọc được block: ${esc(e.message)}</td></tr>`}
 }
+// Digits up to the chain's height are a height; anything else is searched as
+// a hash prefix or a node name, since a hash can start with digits only.
+function isHeight(v){return /^\d+$/.test(v)&&(D?.network?.height==null||+v<=D.network.height)}
 function drawBlocks(){
   const pg=UI.page;if(!pg)return;
   const q=UI.q.trim().toLowerCase();
   let rows=pg.blocks;
-  if(q&&!/^\d+$/.test(q)){const pool=[...D.recent_blocks,...pg.blocks];const seen=new Set();rows=pool.filter(b=>{if(seen.has(b.height))return false;seen.add(b.height);return b.hash.startsWith(q.replace(/^0x/,''))||(lbl(b.proposer)||'').toLowerCase().includes(q)})}
+  if(q&&!isHeight(q)){const pool=[...D.recent_blocks,...pg.blocks];const seen=new Set();rows=pool.filter(b=>{if(seen.has(b.height))return false;seen.add(b.height);return b.hash.startsWith(q.replace(/^0x/,''))||(lbl(b.proposer)||'').toLowerCase().includes(q)})}
   $('blkT').innerHTML=rows.length?rows.map(b=>`<tr class="click" data-h="${b.height}" tabindex="0"><td><b>#${fmt(b.height)}</b></td><td><code>${esc(short(b.hash))}</code></td><td class="num">${b.txs}</td><td class="num">${fmt(b.fees)}</td><td>${esc(b.height===0?'genesis':lbl(b.proposer))}</td><td>${stamp(b.timestamp_ms)}</td><td><span class="tag w">COMMITTED</span></td></tr>`).join(''):'<tr><td colspan="7" class="empty">Không có block khớp.</td></tr>';
   const lo=pg.blocks.length?pg.blocks[pg.blocks.length-1].height:0,hi=pg.blocks.length?pg.blocks[0].height:0;
-  $('pgI').textContent=q&&!/^\d+$/.test(q)?`${rows.length} block khớp trong các block đã tải`:`#${fmt(lo)} tới #${fmt(hi)} trên #${fmt(pg.height)} · đọc từ ${pg.source||'–'}`;
+  $('pgI').textContent=q&&!isHeight(q)?`${rows.length} block khớp trong các block đã tải`:`#${fmt(lo)} tới #${fmt(hi)} trên #${fmt(pg.height)} · đọc từ ${pg.source||'–'}`;
   $('pgP').disabled=lo<=0;$('pgN').disabled=hi>=pg.height;
 }
 async function openBlock(h){
@@ -418,7 +421,7 @@ $('dlgX').onclick=()=>$('dlg').close();
 $('pgP').onclick=()=>{const b=UI.page?.blocks;if(b?.length){UI.before=b[b.length-1].height;loadBlocks()}};
 $('pgN').onclick=()=>{const b=UI.page?.blocks;if(b?.length){const nb=b[0].height+21;UI.before=nb>UI.page.height?null:nb;loadBlocks()}};
 $('bTop').onclick=()=>{UI.before=null;UI.q='';$('q').value='';loadBlocks()};
-$('q').addEventListener('input',e=>{UI.q=e.target.value;const v=UI.q.trim();if(/^\d+$/.test(v)){UI.before=+v+1;loadBlocks()}else drawBlocks()});
+$('q').addEventListener('input',e=>{UI.q=e.target.value;const v=UI.q.trim();if(isHeight(v)){UI.before=+v+1;loadBlocks()}else drawBlocks()});
 $('bPause').onclick=()=>{UI.paused=!UI.paused;$('bPause').setAttribute('aria-pressed',UI.paused);$('bPauseT').textContent=UI.paused?'Tiếp tục':'Tạm dừng';if(!UI.paused)refresh()};
 let gk=0;
 addEventListener('keydown',e=>{

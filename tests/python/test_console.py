@@ -22,6 +22,7 @@ from agentnet.console.state import (
     Approvals,
     Collector,
     ConsoleConfig,
+    Incident,
     NodeTarget,
     connection_report,
     describe_error,
@@ -456,3 +457,73 @@ def test_a_read_that_never_ends_counts_as_unreachable() -> None:
         release.set()
     c.poll(NOW + 2000)  # the late answer arrives and the node is back
     assert c.nodes["node-2"].reachable
+
+
+def test_check_command_reads_node_and_nodes_together(capsys: pytest.CaptureFixture[str]) -> None:
+    from agentnet.console.__main__ import main
+
+    ports = []
+    for _ in range(2):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+    args = ["--check", "--node", f"a=127.0.0.1:{ports[0]}", "--nodes", f"b=127.0.0.1:{ports[1]}"]
+    assert main(args) == 1
+    assert "Đọc được 0/2 node." in capsys.readouterr().out
+
+
+def test_a_tie_between_two_geneses_keeps_the_one_already_followed() -> None:
+    c, nodes = _cluster()
+    del nodes["node-2"]
+    c.nodes.pop("node-2")
+    c.poll(NOW)
+    first = c.genesis
+    # node-0 moves to another chain; one node on each side
+    nodes["node-0"].genesis = "22" * 32
+    kept = len(c.blocks)
+    for k in range(1, 6):
+        c.poll(NOW + k * 1000)
+        assert c.genesis == first
+    assert len(c.blocks) >= kept
+
+
+def test_blocks_are_fetched_without_holding_the_lock() -> None:
+    c, nodes = _cluster()
+    seen: list[bool] = []
+
+    class Watching(_Reader):
+        def blocks(self, start: int, limit: int) -> list[dict[str, Any]]:
+            # a web request on another thread can take the lock meanwhile
+            got: list[bool] = []
+
+            def try_lock() -> None:
+                ok = c.lock.acquire(timeout=1)
+                got.append(ok)
+                if ok:
+                    c.lock.release()
+
+            t = threading.Thread(target=try_lock)
+            t.start()
+            t.join()
+            seen.extend(got)
+            return super().blocks(start, limit)
+
+    c._reader = lambda t: Watching(nodes[t.name])
+    c.poll(NOW)
+    assert seen and all(seen)
+    assert max(c.blocks) == 10
+
+
+def test_trimming_incidents_never_drops_an_open_one() -> None:
+    c, nodes = _cluster()
+    c.poll(NOW)
+    nodes["node-2"].up = False
+    c.poll(NOW + 1000)
+    (open_,) = [i for i in c.incidents if i.status != "resolved"]
+    for k in range(250):
+        c.incidents.append(Incident(f"OLD-{k}", f"old:{k}", "x", 3, "old", NOW))
+        c.incidents[-1].status = "resolved"
+    c.poll(NOW + 2000)
+    assert len(c.incidents) <= 200
+    assert open_ in c.incidents
+    assert [i for i in c.incidents if i.status != "resolved"] == [open_]

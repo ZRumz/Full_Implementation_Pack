@@ -330,9 +330,18 @@ class Collector:
                 self.nodes[r.target.name] = r
             self._choose_reference(t)
             ref = self._ref_status()
+            plan = None
             if ref is not None and ref.metrics is not None:
                 self.history.append((t, ref.metrics.height))
-                self._refresh_blocks(ref)
+                plan = self._blocks_to_fetch(ref)
+        # Fetch blocks without the lock, so the web page is not held up by
+        # a slow node.
+        fetched = self._fetch_blocks(plan) if plan is not None else None
+        with self.lock:
+            if fetched is not None and plan is not None and plan[0] == self.genesis:
+                self._store_blocks(fetched)
+            ref = self._ref_status()
+            if ref is not None and ref.metrics is not None:
                 self._run_agents(ref.metrics, t)
             self._detect(t)
 
@@ -382,7 +391,11 @@ class Collector:
         for n in live:
             assert n.info is not None
             genesis_votes[n.info.genesis] = genesis_votes.get(n.info.genesis, 0) + 1
-        genesis = max(genesis_votes, key=lambda g: genesis_votes[g])
+        top = max(genesis_votes.values())
+        tied = sorted(g for g, v in genesis_votes.items() if v == top)
+        # On a tie keep the genesis we already follow, so two nodes on
+        # different chains do not make the console switch on every poll.
+        genesis = self.genesis if self.genesis in tied else tied[0]
         if self.genesis is not None and genesis != self.genesis:
             # The network was started again from a new genesis: start over.
             self.blocks.clear()
@@ -401,7 +414,9 @@ class Collector:
             ref = self._ref_status()
             return self._reader(ref.target) if ref else None
 
-    def _refresh_blocks(self, ref: NodeStatus) -> None:
+    def _blocks_to_fetch(self, ref: NodeStatus) -> tuple[str | None, NodeTarget, int, int] | None:
+        """Which recent blocks to read from the reference: (genesis, node,
+        first height, count), or None when the cache is current."""
         assert ref.metrics is not None
         top = ref.metrics.height
         if self.blocks and max(self.blocks) > top:
@@ -409,11 +424,19 @@ class Collector:
         have = max(self.blocks) if self.blocks else 0
         start = max(have + 1, top - RECENT_BLOCKS + 1, 1)
         if start > top:
-            return
+            return None
+        return (self.genesis, ref.target, start, min(128, top - start + 1))
+
+    def _fetch_blocks(
+        self, plan: tuple[str | None, NodeTarget, int, int]
+    ) -> list[dict[str, Any]] | None:
+        _, target, start, count = plan
         try:
-            raw = self._reader(ref.target).blocks(start, min(128, top - start + 1))
+            return self._reader(target).blocks(start, count)
         except Exception:
-            return
+            return None
+
+    def _store_blocks(self, raw: list[dict[str, Any]]) -> None:
         for b in raw:
             s = summarize_block(b)
             self.blocks[s["height"]] = s
@@ -548,7 +571,13 @@ class Collector:
                 inc.status, inc.resolved_ms = "resolved", t
                 inc.timeline.append((t, "Điều kiện không còn, tự đóng"))
                 self._log(t, "incident", f"{inc.id} đóng: {inc.title}")
-        del self.incidents[:-200]
+        # Keep at most 200 incidents, dropping the oldest closed ones first;
+        # an open incident is never dropped, or it would open again.
+        extra = len(self.incidents) - 200
+        if extra > 0:
+            closed = [i for i in self.incidents if i.status == "resolved"][:extra]
+            drop = {id(i) for i in closed}
+            self.incidents = [i for i in self.incidents if id(i) not in drop]
 
     def _related_proposal(self, inc: Incident) -> str | None:
         if inc.detector not in ("chain-stall", "missed-slots"):

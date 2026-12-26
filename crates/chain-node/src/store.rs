@@ -10,6 +10,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context};
 use chain_core::{Block, Chain, Hash, ImportOutcome};
@@ -17,6 +18,10 @@ use tracing::warn;
 
 pub struct BlockStore {
     blocks: PathBuf,
+    /// Highest height whose block, and every block below it, is on disk.
+    /// A write that fails leaves this behind the tip, and the next save
+    /// starts from here, so a gap is filled instead of left behind.
+    stored: AtomicU64,
 }
 
 impl BlockStore {
@@ -44,7 +49,10 @@ impl BlockStore {
             }
             Err(e) => return Err(e).context("cannot read the genesis marker"),
         }
-        Ok(BlockStore { blocks })
+        Ok(BlockStore {
+            blocks,
+            stored: AtomicU64::new(0),
+        })
     }
 
     fn path(&self, height: u64) -> PathBuf {
@@ -92,6 +100,7 @@ impl BlockStore {
             }
             loaded += 1;
         }
+        self.stored.store(chain.height(), Ordering::Relaxed);
         Ok(loaded)
     }
 
@@ -106,9 +115,14 @@ impl BlockStore {
     /// moves, including after a reorg that replaced blocks from `from` on.
     pub fn save_canonical(&self, chain: &Chain, from: u64) -> anyhow::Result<()> {
         let tip = chain.height();
-        for h in from.max(1)..=tip {
+        // Start at the first height not known to be on disk, if that is
+        // lower: an earlier write may have failed.
+        let first = from.min(self.stored.load(Ordering::Relaxed) + 1).max(1);
+        self.stored.store(first - 1, Ordering::Relaxed);
+        for h in first..=tip {
             if let Some(block) = chain.block(h) {
                 self.save(block)?;
+                self.stored.store(h, Ordering::Relaxed);
             }
         }
         // Stored heights are contiguous, so a file just above the tip is the
@@ -141,5 +155,46 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     f.write_all(bytes)?;
     f.sync_all()?;
     fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
+    // Sync the directory too, so the rename itself survives a power loss.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chain_core::{GenesisConfig, Keypair};
+
+    fn chain_with(n: u64) -> Chain {
+        let v = Keypair::insecure_from_label("v0");
+        let mut chain = Chain::new(GenesisConfig::new(vec![v.address()], vec![])).unwrap();
+        for i in 1..=n {
+            chain.produce_block(&v, i * 1_000).unwrap();
+        }
+        chain
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("agentnet-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_missed_write_is_filled_by_the_next_save() {
+        let dir = temp_dir("gap");
+        let chain = chain_with(5);
+        let store = BlockStore::open(&dir, chain.genesis_hash()).unwrap();
+        // Heights 1 to 4 were never written, as after a failed write; the
+        // save for height 5 must write them too.
+        store.save_canonical(&chain, 5).unwrap();
+        let mut again = chain_with(0);
+        assert_eq!(store.load_into(&mut again).unwrap(), 5);
+        assert_eq!(again.tip().hash(), chain.tip().hash());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
