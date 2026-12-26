@@ -767,7 +767,9 @@ flowchart LR
 - **Không có đường ghi:** máy chủ HTTP chỉ có `GET` và `HEAD`; phương thức khác
   trả 405. Console không giữ khóa. Agent chạy qua `Coordinator` với adapter luôn
   từ chối `apply`, nên đề xuất chỉ được ghi lại cùng quyết định của `Policy`.
-  Nút ký duyệt bị khóa vì đường ActionToken chưa có trong node.
+  Nút ký duyệt bị khóa vì đường ActionToken chưa có trong node. Module
+  `agentnet.action_token`, `agentnet.rbap` và `agentnet.risk` đã có trong mã
+  console nhưng chưa gắn vào route nào và chưa nối với node.
 - **Bộ phát hiện sự cố:** node không trả lời, chuỗi dừng (đỉnh cũ hơn 5 slot và
   ít nhất 10 giây), node chậm hơn 5 khối, hai node khác hash ở cùng độ cao,
   genesis khác, node không có peer, validator lỡ ít nhất 2 slot liên tiếp của mình (theo số đếm

@@ -171,8 +171,6 @@ class ActionTokenBook:
         ):
             raise ActionTokenError("nonce already used by this agent")
         token_id = intent.digest().hex()
-        if token_id in self._tokens:
-            raise ActionTokenError("this exact intent was already proposed")
         token = ActionToken(token_id=token_id, intent=intent, requester_id=requester.id)
         self._tokens[token_id] = token
         self._log("proposed", requester.id, token, "", epoch)

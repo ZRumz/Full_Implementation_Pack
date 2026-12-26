@@ -778,7 +778,9 @@ flowchart LR
   method gets 405. The console holds no keys. Agents run through a
   `Coordinator` whose adapter always refuses `apply`, so proposals are only
   recorded with the `Policy` decision. The sign buttons are disabled because
-  the ActionToken path does not exist in the node yet.
+  the ActionToken path does not exist in the node yet. The modules
+  `agentnet.action_token`, `agentnet.rbap` and `agentnet.risk` exist in the
+  console code but are not attached to any route or to the node.
 - **Incident detectors:** node unreachable, chain stalled (tip older than 5
   slots and at least 10 seconds), a node more than 5 blocks behind, two nodes
   with different hashes at the same height, a different genesis, a node with
