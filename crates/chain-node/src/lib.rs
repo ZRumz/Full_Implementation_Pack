@@ -15,6 +15,7 @@
 //! block passes.
 
 pub mod dagnet;
+pub mod keys;
 pub mod node;
 pub mod protocol;
 pub mod store;

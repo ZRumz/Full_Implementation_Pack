@@ -1,7 +1,9 @@
-//! `agentnet-node`: run one node of a local development network.
+//! `agentnet-node`: run one node of an agentnet network.
 //!
-//! Keys come from labels (`--validators v0,v1,v2 --key v0`), which is only
-//! safe for local testing: anyone who knows a label can sign with it.
+//! Keys come from files: `--key-file` holds this node's secret key (mode
+//! `0600`) and `--validators-file` lists the validators' public keys. Make
+//! them with `agentnet-node keygen`. The node has no way to derive a key from
+//! a label, so a key cannot be guessed from a name.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -11,12 +13,41 @@ use anyhow::{bail, Context};
 use chain_core::consensus::ValidatorSet;
 use chain_core::{Address, GenesisConfig, Hash, Keypair};
 use chain_node::dagnet::{DagNet, RoundStore, ROUND_EVERY};
+use chain_node::keys::{self, NamedValidator};
 use chain_node::{Node, NodeConfig};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(version, about = "Run an agentnet development node")]
+#[command(
+    version,
+    about = "Run an agentnet node",
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    run: Args,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Make one secret key file per NAME in --out (mode 0600, never
+    /// overwritten) and print a validators file line (`NAME HEX`) for each.
+    Keygen {
+        /// Directory for the key files; created if missing.
+        #[arg(long)]
+        out: PathBuf,
+        /// Also write the printed lines to this validators file in --out.
+        #[arg(long)]
+        validators_file: Option<String>,
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+}
+
+#[derive(clap::Args, Debug)]
 struct Args {
     /// Address to listen on for peers.
     #[arg(long, default_value = "127.0.0.1:7000")]
@@ -25,15 +56,16 @@ struct Args {
     /// service name); repeat for several.
     #[arg(long = "peer")]
     peers: Vec<String>,
-    /// Comma-separated validator labels, in schedule order. Must be the same
-    /// on every node.
-    #[arg(long, value_delimiter = ',', default_value = "v0,v1,v2")]
-    validators: Vec<String>,
-    /// Label of this node's validator key. Omit to run a non-validating node.
+    /// Validators' public keys in schedule order, one per line as `HEX` or
+    /// `NAME HEX`. Must be the same on every node: it is part of the genesis.
     #[arg(long)]
-    key: Option<String>,
-    /// Genesis balance as LABEL=AMOUNT; repeat for several.
-    #[arg(long = "alloc", default_values_t = ["alice=1000000".to_string()])]
+    validators_file: Option<PathBuf>,
+    /// This node's secret validator key (32 bytes, raw or hex; mode 0600).
+    /// Omit to run a node that follows the chain without producing blocks.
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// Genesis balance as ADDRESS=AMOUNT (hex address); repeat for several.
+    #[arg(long = "alloc")]
     allocs: Vec<String>,
     /// Slot length in milliseconds. Part of the genesis: must be the same on
     /// every node.
@@ -50,13 +82,14 @@ struct Args {
     metrics_every: u64,
     /// Also run DAG gossip and checkpoint finality beside the PoA chain. PoA
     /// still makes every block; the DAG only orders and finalizes checkpoints.
-    /// Needs --key, and every validator must run with it.
+    /// Needs --key-file, and every validator must run with it.
     #[arg(long)]
     dag: bool,
     /// Address the DAG gossip listens on.
     #[arg(long, default_value = "127.0.0.1:7100")]
     dag_listen: SocketAddr,
-    /// Another validator's DAG endpoint as LABEL=HOST:PORT; repeat for each.
+    /// Another validator's DAG endpoint as NAME=HOST:PORT, where NAME is a
+    /// name from --validators-file or a hex address; repeat for each.
     #[arg(long = "dag-peer")]
     dag_peers: Vec<String>,
 }
@@ -72,25 +105,46 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let args = Args::parse();
-
-    if let Some(k) = &args.key {
-        if !args.validators.contains(k) {
-            bail!("--key {k} is not in --validators");
-        }
+    let cli = Cli::parse();
+    if let Some(Command::Keygen {
+        out,
+        validators_file,
+        names,
+    }) = cli.command
+    {
+        return keygen(&out, validators_file.as_deref(), &names);
     }
-    let validators: Vec<Address> = args
-        .validators
-        .iter()
-        .map(|l| Keypair::insecure_from_label(l).address())
-        .collect();
+    let args = cli.run;
+
+    let named = keys::read_validators_file(
+        args.validators_file
+            .as_deref()
+            .context("--validators-file is required (make one with `agentnet-node keygen`)")?,
+    )?;
+    let validators: Vec<Address> = named.iter().map(|v| v.address).collect();
+    let key = match &args.key_file {
+        Some(path) => {
+            let kp = keys::read_key_file(path)?;
+            if !validators.contains(&kp.address()) {
+                bail!(
+                    "the key in {} ({}) is not in the validators file",
+                    path.display(),
+                    kp.address()
+                );
+            }
+            Some(kp)
+        }
+        None => None,
+    };
     let allocations = args
         .allocs
         .iter()
         .map(|a| {
-            let (label, amount) = a.split_once('=').context("--alloc must be LABEL=AMOUNT")?;
+            let (addr, amount) = a
+                .split_once('=')
+                .context("--alloc must be ADDRESS=AMOUNT")?;
             Ok((
-                Keypair::insecure_from_label(label).address(),
+                Address::from_hex(addr).with_context(|| format!("--alloc address {addr}"))?,
                 amount.parse()?,
             ))
         })
@@ -102,21 +156,18 @@ async fn main() -> anyhow::Result<()> {
     let data_dir = args.data_dir.clone();
     let mut cfg = NodeConfig::new(args.listen, genesis);
     cfg.peer_hosts = args.peers;
-    cfg.validator = args.key.as_deref().map(Keypair::insecure_from_label);
+    cfg.validator = key.clone();
     cfg.data_dir = args.data_dir;
     let node = Node::start(cfg).await?;
 
     let dag = if args.dag {
-        let key = args
-            .key
-            .as_deref()
-            .context("--dag needs --key: only validators take part in DAG gossip")?;
+        let key = key.context("--dag needs --key-file: only validators take part in DAG gossip")?;
         Some(
             start_dag(
                 args.dag_listen,
                 &args.dag_peers,
                 key,
-                validators,
+                &named,
                 data_dir.as_deref(),
             )
             .await?,
@@ -171,12 +222,12 @@ async fn main() -> anyhow::Result<()> {
 async fn start_dag(
     listen: SocketAddr,
     peers: &[String],
-    key: &str,
-    validators: Vec<Address>,
+    key: Keypair,
+    named: &[NamedValidator],
     data_dir: Option<&Path>,
 ) -> anyhow::Result<DagRunner> {
-    let set = ValidatorSet::new(validators)?;
-    let net = DagNet::bind(Keypair::insecure_from_label(key), set, listen).await?;
+    let set = ValidatorSet::new(named.iter().map(|v| v.address).collect())?;
+    let net = DagNet::bind(key, set, listen).await?;
     // restore before any peer is dialed, so no live vertex can arrive first
     let store = match data_dir {
         Some(dir) => {
@@ -192,15 +243,15 @@ async fn start_dag(
         }
     };
     for spec in peers {
-        let (label, hostport) = spec
+        let (who, hostport) = spec
             .split_once('=')
-            .context("--dag-peer must be LABEL=HOST:PORT")?;
+            .context("--dag-peer must be NAME=HOST:PORT")?;
         let addr = tokio::net::lookup_host(hostport)
             .await
             .with_context(|| format!("resolving {hostport}"))?
             .next()
             .with_context(|| format!("{hostport} has no address"))?;
-        net.add_peer(Keypair::insecure_from_label(label).address(), addr)?;
+        net.add_peer(keys::resolve(named, who)?, addr)?;
     }
     tracing::info!(listen = %net.local_addr(), round = net.next_round(), "dag gossip started");
     Ok(DagRunner { net, store })
@@ -218,6 +269,27 @@ fn dag_step(dag: &DagRunner, node: &Node) -> anyhow::Result<()> {
     })?;
     if let Some(r) = proposed {
         tracing::debug!(round = r, "dag round proposed");
+    }
+    Ok(())
+}
+
+/// `agentnet-node keygen`: fresh keys, one file per name.
+fn keygen(out: &Path, validators_file: Option<&str>, names: &[String]) -> anyhow::Result<()> {
+    std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
+    let mut lines = String::new();
+    for name in names {
+        if name.is_empty() || name.contains(['/', '\\', ' ']) || name.starts_with('.') {
+            bail!("{name:?} cannot be used as a key file name");
+        }
+        let kp = keys::generate()?;
+        keys::write_key_file(&out.join(format!("{name}.key")), &kp)?;
+        lines.push_str(&format!("{name} {}\n", kp.address()));
+    }
+    print!("{lines}");
+    if let Some(file) = validators_file {
+        let path = out.join(file);
+        std::fs::write(&path, &lines)
+            .with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(())
 }

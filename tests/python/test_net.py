@@ -113,19 +113,37 @@ NODE_BIN = pathlib.Path(__file__).resolve().parents[2] / "target" / "debug" / "a
 
 
 @pytest.mark.skipif(not NODE_BIN.exists(), reason="build with: cargo build -p chain-node")
-def test_live_nodes_enact_a_vote_from_python_agents():
+def test_live_nodes_enact_a_vote_from_python_agents(tmp_path):
+    from nodekeys import make_keys
+
     from agentnet._chain import Keypair
     from agentnet.net import NodeVotingAdapter
+
+    make_keys(tmp_path, ["v0", "v1"])
 
     ports = []
     for _ in range(2):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             ports.append(s.getsockname()[1])
-    common = ["--validators", "v0,v1", "--slot-ms", "100", "--metrics-every", "0"]
+    common = [
+        "--validators-file",
+        str(tmp_path / "validators.txt"),
+        "--slot-ms",
+        "100",
+        "--metrics-every",
+        "0",
+    ]
     procs = [
         subprocess.Popen(
-            [str(NODE_BIN), "--listen", f"127.0.0.1:{ports[0]}", "--key", "v0", *common],
+            [
+                str(NODE_BIN),
+                "--listen",
+                f"127.0.0.1:{ports[0]}",
+                "--key-file",
+                str(tmp_path / "v0.key"),
+                *common,
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env={**os.environ, "RUST_LOG": "warn"},
@@ -135,8 +153,8 @@ def test_live_nodes_enact_a_vote_from_python_agents():
                 str(NODE_BIN),
                 "--listen",
                 f"127.0.0.1:{ports[1]}",
-                "--key",
-                "v1",
+                "--key-file",
+                str(tmp_path / "v1.key"),
                 "--peer",
                 f"127.0.0.1:{ports[0]}",
                 *common,
@@ -169,7 +187,8 @@ def test_live_nodes_enact_a_vote_from_python_agents():
                 return [SetFeeFloor(2)]
 
         for i, client in enumerate(clients):
-            voter = Keypair.insecure_from_label(f"v{i}")
+            seed = bytes.fromhex((tmp_path / f"v{i}.key").read_text().strip())
+            voter = Keypair.from_seed(seed)
             Coordinator(NodeVotingAdapter(client, voter), [RaiseFee()], Policy()).step(0)
         wait(lambda: all(c.metrics().fee_floor == 2 for c in clients), "enactment")
         heights = {c.metrics().governance_events[-1].height for c in clients}

@@ -299,7 +299,10 @@ NODE_BIN = pathlib.Path(__file__).resolve().parents[2] / "target" / "debug" / "a
 
 
 @pytest.mark.skipif(not NODE_BIN.exists(), reason="build with: cargo build -p chain-node")
-def test_live_node_read_requests() -> None:
+def test_live_node_read_requests(tmp_path: pathlib.Path) -> None:
+    from nodekeys import make_keys
+
+    make_keys(tmp_path, ["v0"])
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -308,10 +311,10 @@ def test_live_node_read_requests() -> None:
             str(NODE_BIN),
             "--listen",
             f"127.0.0.1:{port}",
-            "--validators",
-            "v0",
-            "--key",
-            "v0",
+            "--validators-file",
+            str(tmp_path / "validators.txt"),
+            "--key-file",
+            str(tmp_path / "v0.key"),
             "--slot-ms",
             "50",
             "--metrics-every",

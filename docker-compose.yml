@@ -14,9 +14,14 @@
 # published on 127.0.0.1 only: it has no login yet. Steps for Docker Desktop
 # are in docs/DOCKER_DESKTOP.md.
 #
-# Every node must get the same --validators and --alloc, since they make up
-# the genesis. Validator keys come from labels (v0, v1, v2), which is only
-# safe for local testing.
+# Every node must get the same validators file and --alloc, since they make
+# up the genesis. Each validator reads its own secret key from a Docker
+# secret; no container sees another's key. Make the keys once, after the
+# first build:
+#
+#   docker compose build
+#   scripts/dev-keys.sh            # writes secrets/v0.key ... and secrets/validators.txt
+#   docker compose up -d
 
 x-node: &node
   build:
@@ -35,22 +40,29 @@ services:
   # down -v` deletes the volumes and starts the chain over.
   node-0:
     <<: *node
-    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v0", "--data-dir", "/data"]
+    command: ["--listen", "0.0.0.0:7000", "--validators-file", "/run/secrets/validators",
+              "--key-file", "/run/secrets/v0_key", "--data-dir", "/data"]
+    secrets: [validators, v0_key]
     volumes: ["node-0-data:/data"]
   node-1:
     <<: *node
-    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v1", "--data-dir", "/data",
+    command: ["--listen", "0.0.0.0:7000", "--validators-file", "/run/secrets/validators",
+              "--key-file", "/run/secrets/v1_key", "--data-dir", "/data",
               "--peer", "node-0:7000"]
+    secrets: [validators, v1_key]
     volumes: ["node-1-data:/data"]
   node-2:
     <<: *node
-    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--key", "v2", "--data-dir", "/data",
+    command: ["--listen", "0.0.0.0:7000", "--validators-file", "/run/secrets/validators",
+              "--key-file", "/run/secrets/v2_key", "--data-dir", "/data",
               "--peer", "node-0:7000", "--peer", "node-1:7000"]
+    secrets: [validators, v2_key]
     volumes: ["node-2-data:/data"]
   follower:
     <<: *node
-    command: ["--listen", "0.0.0.0:7000", "--validators", "v0,v1,v2", "--data-dir", "/data",
+    command: ["--listen", "0.0.0.0:7000", "--validators-file", "/run/secrets/validators", "--data-dir", "/data",
               "--peer", "node-0:7000", "--peer", "node-1:7000", "--peer", "node-2:7000"]
+    secrets: [validators]
     volumes: ["follower-data:/data"]
 
   console:
@@ -76,6 +88,17 @@ services:
 
 networks:
   chain: {}
+
+# Made by scripts/dev-keys.sh. Each key is mounted only into its own node.
+secrets:
+  validators:
+    file: ./secrets/validators.txt
+  v0_key:
+    file: ./secrets/v0.key
+  v1_key:
+    file: ./secrets/v1.key
+  v2_key:
+    file: ./secrets/v2.key
 
 volumes:
   node-0-data: {}

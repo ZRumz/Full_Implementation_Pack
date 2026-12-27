@@ -87,8 +87,12 @@ python -m venv .venv && . .venv/bin/activate
 ```
 
 ```bash
-pip install -e ".[dev]"
+MATURIN_PEP517_ARGS="--features insecure-sim" pip install -e ".[dev]"
 ```
+
+The `insecure-sim` feature adds the simulation helpers (keys in Python,
+signing votes, producing blocks) that the tests and `agentnet.sim` use. A
+production install leaves it out: `pip install .`.
 
 ```bash
 cargo test --workspace && pytest
@@ -104,24 +108,33 @@ python -m agentnet.sim --ticks 40 -v
 
 ### Running a local network
 
+Make a secret key for each validator. `keygen` writes `keys/v0.key` and so
+on with mode `0600`, never replaces an existing file, and lists the public
+keys in `keys/validators.txt`:
+
+```bash
+cargo run -p chain-node -- keygen --out keys --validators-file validators.txt v0 v1 v2
+```
+
 Three validators in a line (`v2 → v1 → v0`), so gossip has to be relayed:
 
 ```bash
-cargo run -p chain-node -- --listen 127.0.0.1:7000 --key v0
+cargo run -p chain-node -- --listen 127.0.0.1:7000 --validators-file keys/validators.txt --key-file keys/v0.key
 ```
 
 ```bash
-cargo run -p chain-node -- --listen 127.0.0.1:7001 --key v1 --peer 127.0.0.1:7000
+cargo run -p chain-node -- --listen 127.0.0.1:7001 --validators-file keys/validators.txt --key-file keys/v1.key --peer 127.0.0.1:7000
 ```
 
 ```bash
-cargo run -p chain-node -- --listen 127.0.0.1:7002 --key v2 --peer 127.0.0.1:7001
+cargo run -p chain-node -- --listen 127.0.0.1:7002 --validators-file keys/validators.txt --key-file keys/v2.key --peer 127.0.0.1:7001
 ```
 
-Every node must be started with the same `--validators` (default
-`v0,v1,v2`), `--alloc` and `--slot-ms` values, since they make up the
-genesis. Leave out `--key` to run a node that follows the chain without
-producing blocks.
+Every node must be started with the same validators file, `--alloc`
+(`ADDRESS=AMOUNT`) and `--slot-ms` values, since they make up the genesis.
+Leave out `--key-file` to run a node that follows the chain without
+producing blocks. A node refuses a key file that group or others can read,
+and a key that is not in the validators file.
 
 Run one validator's agents against its node. Approved actions become that
 validator's signed votes:
@@ -135,7 +148,7 @@ from agentnet.agents import FeeAgent, LivenessAgent
 from agentnet.net import NodeClient, NodeVotingAdapter
 
 client = NodeClient("127.0.0.1", 7000)
-voter = Keypair.insecure_from_label("v0")  # this node's validator key
+voter = Keypair.from_seed(bytes.fromhex(open("keys/v0.key").read()))  # this node's validator key
 coordinator = Coordinator(NodeVotingAdapter(client, voter), [LivenessAgent(), FeeAgent()], Policy())
 for entry in coordinator.step(now_ms=int(time.time() * 1000)):
     print(entry)
@@ -172,11 +185,12 @@ and policy run, and approved actions are only logged.
 ```python
 import json
 
+# simulation build only (the insecure-sim feature)
 from agentnet._chain import Chain, Keypair
 
-vals = [Keypair.insecure_from_label(f"v{i}") for i in range(3)]
+vals = [Keypair.from_seed(bytes([i + 1]) * 32) for i in range(3)]
 by_addr = {v.address: v for v in vals}
-alice = Keypair.insecure_from_label("alice")
+alice = Keypair.from_seed(bytes([9]) * 32)
 chain = Chain([v.address for v in vals], {alice.address: 1_000}, slot_ms=1_000)
 
 chain.submit_transfer(alice, vals[0].address, amount=10, fee=1, nonce=0)
@@ -199,10 +213,20 @@ agent = ModelAgent(complete=lambda prompt: my_llm_client(prompt))
 
 ### Docker network and operator console
 
-Three validators, one following node and the operator console:
+Three validators, one following node and the operator console. Make the
+validator keys once after the first build; each key is mounted as a Docker
+secret into its own node only:
 
 ```bash
-docker compose up --build -d
+docker compose build
+```
+
+```bash
+scripts/dev-keys.sh
+```
+
+```bash
+docker compose up -d
 ```
 
 Then open <http://127.0.0.1:8080>. The console reads every node with the
@@ -241,9 +265,9 @@ for what the console reads and what it leaves out.
 
 ## Scope and next steps
 
-This is a development starting point, not a production network.
-`insecure_from_label` keys are for tests and simulations only. Natural next
-steps:
+This is a development starting point, not a production network. Keys
+derived from labels exist only in tests and in the `insecure-sim` Python
+build; the node binary has no way to make one. Natural next steps:
 
 - **Finality:** longest-chain fork choice gives no point after which a
   block can never be reverted. A BFT protocol would add finality.

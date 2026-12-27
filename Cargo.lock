@@ -108,6 +108,7 @@ dependencies = [
  "chain-core",
  "clap",
  "getrandom",
+ "hex",
  "serde",
  "serde_json",
  "thiserror",

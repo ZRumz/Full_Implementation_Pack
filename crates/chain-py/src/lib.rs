@@ -42,6 +42,7 @@ impl PyKeypair {
 
     /// Deterministic key derived from a label. For tests and simulations
     /// only: anyone who knows the label can sign as this key.
+    #[cfg(feature = "insecure-sim")]
     #[staticmethod]
     fn insecure_from_label(label: &str) -> Self {
         PyKeypair(core::Keypair::insecure_from_label(label))

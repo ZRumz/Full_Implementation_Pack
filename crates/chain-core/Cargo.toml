@@ -12,3 +12,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+[features]
+# Keypair::insecure_from_label: keys anyone can derive from a label. For tests
+# and simulations only; a release node is built without it.
+insecure-labels = []
