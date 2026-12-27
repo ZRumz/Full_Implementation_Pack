@@ -296,6 +296,7 @@ async fn main() -> anyhow::Result<()> {
                         dropped_full = d.net.dropped_full(),
                         dropped_offline = d.net.dropped_offline(),
                         equivocations = d.net.with_node(|n| n.dag().evidence().len()),
+                        evidence_dropped = d.net.with_node(|n| n.dag().evidence_dropped()),
                         checkpoint_conflicts = d.net.with_node(|n| n.checkpoint_conflicts()),
                         finality_digest_mismatch = d.net.with_node(|n| n.finality_digest_mismatch()),
                         "dag"
