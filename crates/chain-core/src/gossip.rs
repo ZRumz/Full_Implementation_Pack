@@ -217,6 +217,20 @@ impl Node {
         out
     }
 
+    /// Puts back vertices from [`Node::take_fresh`] that could not be stored,
+    /// ahead of any stored since, so the next call returns them again in order.
+    pub fn requeue_fresh(&mut self, mut vertices: Vec<Vertex>) {
+        vertices.append(&mut self.fresh);
+        self.fresh = vertices;
+    }
+
+    /// Puts back certificates from [`Node::take_fresh_certs`] that could not
+    /// be stored, ahead of any accepted since.
+    pub fn requeue_fresh_certs(&mut self, mut certs: Vec<CertRecord>) {
+        certs.append(&mut self.fresh_certs);
+        self.fresh_certs = certs;
+    }
+
     /// Own checkpoint votes signed since the last call. Store them durably
     /// before sending anything; on failure hand them back with
     /// [`Node::requeue_unsaved_votes`].

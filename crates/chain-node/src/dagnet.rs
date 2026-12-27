@@ -228,9 +228,18 @@ fn append_lines<T: serde::Serialize>(path: &Path, items: &[T]) -> anyhow::Result
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
-    f.write_all(&bytes)?;
-    f.sync_data()?;
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let before = f.metadata()?.len();
+    let written = f.write_all(&bytes).and_then(|()| f.sync_data());
+    if let Err(e) = written {
+        // a write cut short leaves part of a line; the next append would be
+        // glued to it and turn it into a bad middle line, so cut it off now
+        if let Err(cut) = f.set_len(before).and_then(|()| f.sync_data()) {
+            warn!(path = %path.display(), error = %cut, "could not cut a failed append back");
+        }
+        return Err(e).with_context(|| format!("appending to {}", path.display()));
+    }
     Ok(())
 }
 
@@ -284,28 +293,87 @@ fn rewrite_lines<T: serde::Serialize>(path: &Path, items: &[T]) -> anyhow::Resul
     write_atomic(path, &bytes)
 }
 
-/// Reads the JSON-lines values at `path`, oldest first. A missing file is empty.
-/// A last line that does not parse is a write cut short by a crash, and is
-/// ignored; a bad line anywhere else means the file is damaged, and is an error.
-fn load_lines<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Vec<T>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+/// Reads the JSON-lines values at `path`, oldest first, with the length in
+/// bytes of the part of the file that holds them. A missing file is empty.
+/// A last line that does not parse, or has no line end, is a write cut short
+/// by a crash, and is left out; a bad line anywhere else means the file is
+/// damaged, and is an error.
+fn read_lines<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<(Vec<T>, u64)> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    // (start, end) of each line that is not blank; end includes its b'\n'
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = bytes[start..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| start + i + 1);
+        if !bytes[start..end].iter().all(u8::is_ascii_whitespace) {
+            lines.push((start, end));
+        }
+        start = end;
+    }
     let mut out = Vec::with_capacity(lines.len());
-    for (i, line) in lines.iter().enumerate() {
-        match serde_json::from_str::<T>(line) {
-            Ok(v) => out.push(v),
-            Err(e) if i + 1 == lines.len() => {
-                warn!(path = %path.display(), error = %e, "ignoring a torn last line in the log");
-                break;
+    let mut good = 0u64;
+    for (i, &(a, b)) in lines.iter().enumerate() {
+        let last = i + 1 == lines.len();
+        let ended = bytes[b - 1] == b'\n';
+        match serde_json::from_slice::<T>(&bytes[a..b]) {
+            Ok(v) if ended => {
+                out.push(v);
+                good = b as u64;
             }
+            Ok(_) if last => {
+                warn!(path = %path.display(), "ignoring a last line with no line end in the log");
+            }
+            Err(e) if last => {
+                warn!(path = %path.display(), error = %e, "ignoring a torn last line in the log");
+            }
+            Ok(_) => bail!(
+                "{}: line {} has no line end but is not the last",
+                path.display(),
+                i + 1
+            ),
             Err(e) => bail!("{}: line {} does not parse: {e}", path.display(), i + 1),
         }
     }
-    Ok(out)
+    if out.len() == lines.len() {
+        // nothing torn: keep trailing blank lines as part of the good file
+        good = bytes.len() as u64;
+    }
+    Ok((out, good))
+}
+
+/// Reads the JSON-lines values at `path`, oldest first, as [`read_lines`] does.
+fn load_lines<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Vec<T>> {
+    read_lines(path).map(|(items, _)| items)
+}
+
+/// Like [`load_lines`], and also cuts a torn last line off the file, so the
+/// next append starts on a fresh line instead of turning the torn line into
+/// a bad middle line that stops the next restart. Used when a node restores.
+fn load_and_repair<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Vec<T>> {
+    let (items, good) = read_lines(path)?;
+    let len = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(items),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if good < len {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        f.set_len(good)
+            .and_then(|()| f.sync_all())
+            .with_context(|| format!("cutting the torn last line of {}", path.display()))?;
+        warn!(path = %path.display(), bytes = len - good, "cut a torn last line off the log");
+    }
+    Ok(items)
 }
 
 /// Reads the vertices stored at `path`, oldest first. A missing file is empty.
@@ -353,8 +421,17 @@ impl Shared {
         let fresh = node.take_fresh();
         let certs = node.take_fresh_certs();
         if let Some(dir) = dir.as_ref() {
-            append_lines(&dir.join(VERTEX_LOG), &fresh)?;
-            append_lines(&dir.join(CERT_LOG), &certs)?;
+            // a batch that could not be stored goes back to the node, so the
+            // next call stores it; dropping it would leave holes in the log
+            if let Err(e) = append_lines(&dir.join(VERTEX_LOG), &fresh) {
+                node.requeue_fresh(fresh);
+                node.requeue_fresh_certs(certs);
+                return Err(e.context("storing dag vertices"));
+            }
+            if let Err(e) = append_lines(&dir.join(CERT_LOG), &certs) {
+                node.requeue_fresh_certs(certs);
+                return Err(e.context("storing dag certificates"));
+            }
         }
         if let Some(snap) = node.plan_snapshot() {
             if let Some(dir) = dir.as_ref() {
@@ -381,7 +458,7 @@ impl Shared {
     fn on_message(&self, peer: Address, msg: GossipMessage) {
         let out = self.node.lock().unwrap().handle(peer, msg);
         if let Err(e) = self.persist() {
-            warn!(error = %e, "could not store received dag vertices; peers will send them again");
+            warn!(error = %e, "could not store received dag vertices; they are kept and stored on a later try");
         }
         self.dispatch(self.hold_unstored_checkpoints(out));
     }
@@ -670,10 +747,10 @@ impl DagNet {
         }
         // own checkpoint votes before any vertex, so nothing ordered after the
         // restart can be signed at a height this node already signed
-        for vote in load_lines::<chain_core::finality::Vote>(&dir.join(SIGNED_LOG))? {
+        for vote in load_and_repair::<chain_core::finality::Vote>(&dir.join(SIGNED_LOG))? {
             node.restore_own_vote(vote);
         }
-        let vertices: Vec<Vertex> = load_vertices(&dir.join(VERTEX_LOG))?;
+        let vertices: Vec<Vertex> = load_and_repair(&dir.join(VERTEX_LOG))?;
         let mut n = 0;
         for v in vertices {
             let id = v.id();
@@ -684,7 +761,7 @@ impl DagNet {
                 n += 1;
             }
         }
-        for rec in load_lines::<CertRecord>(&dir.join(CERT_LOG))? {
+        for rec in load_and_repair::<CertRecord>(&dir.join(CERT_LOG))? {
             node.restore_cert(rec);
         }
         drop(node);
@@ -1204,7 +1281,10 @@ mod tests {
                 "FINAL went back after the restart"
             );
         }
-        // stop the nodes first: a tick still running may write to the dir
+        // stop the nodes first, and wait: a tick still running may write to the dir
+        for net in &nets {
+            net.shutdown().await;
+        }
         drop(nets);
         for dir in &dirs {
             let _ = std::fs::remove_dir_all(dir);
@@ -1258,7 +1338,7 @@ mod tests {
         drop(nets);
         // once shut down, nothing touches the data dirs, so the restart reads settled files
         let files = |d: &PathBuf| {
-            [VERTEX_LOG, CERT_LOG, SNAPSHOT_FILE].map(|f| {
+            [VERTEX_LOG, CERT_LOG, SNAPSHOT_FILE, SIGNED_LOG].map(|f| {
                 std::fs::metadata(d.join(f))
                     .ok()
                     .map(|m| (m.len(), m.modified().ok()))
@@ -1296,6 +1376,9 @@ mod tests {
             digests.iter().all(|d| *d == digests[0]),
             "nodes disagree on the checkpoint digest"
         );
+        for net in &nets {
+            net.shutdown().await;
+        }
         drop(nets);
         for dir in &dirs {
             let _ = std::fs::remove_dir_all(dir);
@@ -1326,6 +1409,81 @@ mod tests {
         )
         .unwrap();
         assert!(load_vertices(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A torn last line is cut off when the node restores, so the appends
+    /// after the restart start on a fresh line and the next restart still
+    /// reads the whole log.
+    #[test]
+    fn a_torn_last_line_is_cut_on_restore_and_later_appends_still_load() {
+        use std::io::Write;
+        let kp = Keypair::insecure_from_label("repair-test");
+        let v0 = Vertex::sign(&kp, 0, Vec::new(), Hash::digest(b"p0"));
+        let v1 = Vertex::sign(&kp, 1, Vec::new(), Hash::digest(b"p1"));
+        let dir = scratch_dir("repair");
+        let path = dir.join(VERTEX_LOG);
+        let whole = serde_json::to_string(&v1).unwrap();
+        let torn: [&[u8]; 3] = [
+            b"{\"round\":",   // cut mid-line
+            b"\0\0\0\0\n",    // zero-filled after a power cut
+            whole.as_bytes(), // whole value, no line end
+        ];
+        for tail in torn {
+            let _ = std::fs::remove_file(&path);
+            append_line(&path, &v0).unwrap();
+            let good = std::fs::metadata(&path).unwrap().len();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(tail)
+                .unwrap();
+            assert_eq!(load_and_repair::<Vertex>(&path).unwrap(), vec![v0.clone()]);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                good,
+                "torn tail cut"
+            );
+            // the next append after the restart, and the restart after it
+            append_line(&path, &v1).unwrap();
+            assert_eq!(
+                load_vertices(&path).unwrap(),
+                vec![v0.clone(), v1.clone()],
+                "the log reads whole after an append"
+            );
+        }
+        // a whole log is left as it is
+        let len = std::fs::metadata(&path).unwrap().len();
+        load_and_repair::<Vertex>(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A batch that could not be stored is kept and stored by the next call,
+    /// instead of being dropped and leaving a hole in the log.
+    #[tokio::test]
+    async fn a_failed_store_keeps_the_batch_for_the_next_try() {
+        let kp = Keypair::insecure_from_label("store-fail");
+        let set = ValidatorSet::new(vec![kp.address()]).unwrap();
+        let dir = scratch_dir("store-fail");
+        let net = DagNet::bind(kp.clone(), set, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        net.restore_from(&dir).unwrap();
+        // a directory where the vertex log belongs makes every append fail
+        std::fs::create_dir(dir.join(VERTEX_LOG)).unwrap();
+        assert!(net.step(Hash::digest(b"a"), |_| Ok(())).is_err());
+        assert_eq!(net.with_node(|n| n.dag().len()), 1, "signed and held");
+        std::fs::remove_dir(dir.join(VERTEX_LOG)).unwrap();
+        net.shared.persist().unwrap();
+        assert_eq!(
+            load_vertices(&dir.join(VERTEX_LOG)).unwrap().len(),
+            1,
+            "the vertex of the failed store is stored by the next try"
+        );
+        net.shutdown().await;
+        drop(net);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1368,6 +1526,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(net.next_round(), 3);
+        net.shutdown().await;
         drop(net);
 
         // restart: round 2 comes back from the log, the counter from its file
@@ -1385,6 +1544,7 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(mine_at(&net, 4), 0, "nothing signed at round 4");
+        net.shutdown().await;
         drop(net);
 
         // restart: the node is past round 4 and never signs it, whatever the payload
@@ -1402,6 +1562,7 @@ mod tests {
         for r in 0..=5 {
             assert!(mine_at(&net, r) <= 1, "two own vertices at round {r}");
         }
+        net.shutdown().await;
         drop(net);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1439,6 +1600,9 @@ mod tests {
             assert!(!net.with_node(|n| n.has_unsaved_votes()));
             stored.push(votes);
         }
+        for net in &nets {
+            net.shutdown().await;
+        }
         drop(nets);
 
         // restart all four from their directories
@@ -1452,6 +1616,9 @@ mod tests {
         run_until(&nets, &dirs, 24).await;
         for net in &nets {
             assert_eq!(net.with_node(|n| n.checkpoint_conflicts()), 0);
+        }
+        for net in &nets {
+            net.shutdown().await;
         }
         drop(nets);
         for dir in &dirs {
