@@ -10,9 +10,10 @@
 //!   pair is kept as evidence.
 //! - [`Dag::order`] turns the DAG into one sequence. The leader of round `r` is
 //!   `validators[r % n]` (the same schedule as the PoA chain). Its vertex is an
-//!   anchor, committed once `f+1` vertices of round `r+1` point at it. Round `r`
-//!   is decided only when round `r+1` already holds a quorum, so the decision
-//!   does not change as later vertices arrive.
+//!   anchor, committed directly once `f+1` vertices of round `r+1` point at it.
+//!   A direct commit also commits, oldest first, the earlier anchors it reaches
+//!   through its parents (Bullshark's indirect commit), so the sequence does
+//!   not depend on when each vote arrived.
 //!
 //! What it does not do yet (phase 2 and later):
 //! - Reliable broadcast of vertices between nodes, and availability
@@ -415,27 +416,37 @@ impl Dag {
     ///
     /// Anchors sit on even rounds only: the leader of round `r` (r even) is
     /// the anchor, and the votes are the eligible vertices of round `r+1` that
-    /// name it as a parent. An anchor is *direct* once it has `f+1` votes. A
-    /// direct anchor stays direct as the DAG grows, so this decision is final:
-    /// no node can later reach a different verdict for it. Nothing is ever
-    /// decided "skipped" by an absence of votes; an anchor that is not direct
-    /// simply has not been decided yet.
+    /// name it as a parent. An anchor is *direct* once it has `f+1` votes.
     ///
-    /// Output: each direct anchor, in round order, appends its causal history
-    /// that is not yet ordered (sorted by round, author, id). Two facts make
-    /// this a stable prefix. Any direct anchor `b` below a direct anchor `a`
-    /// (at least two rounds lower) is in `a`'s causal history, because `a`'s
-    /// history holds `n-f` vertices per round and `b`'s votes can't all lie
-    /// outside it. So a node that has seen more anchors emits the same
-    /// sequence, just further along.
+    /// Bullshark's commit rule. When an anchor `a` above the last committed
+    /// round becomes direct, the anchors between the last committed round and
+    /// `a` are walked from newest to oldest. Each one that the current head
+    /// reaches by a path of parents is committed too, and becomes the head;
+    /// one that it does not reach is skipped for good. Then the chain of
+    /// anchors is committed oldest first, each appending its causal history
+    /// that is not yet ordered (sorted by round, author, id).
+    ///
+    /// Why every node emits the same sequence: whether an anchor reaches another
+    /// is fixed by the vertices themselves, not by when they arrived. And an
+    /// anchor `b` that some node saw direct is reached by every later anchor
+    /// `a` that commits: `a`'s history holds `n-f` vertices of `b`'s vote
+    /// round, `b` has `f+1` votes, and the two sets meet. So a node that sees
+    /// `b` direct and a node that only sees `a` direct commit the same chain.
+    /// For the same reason a skipped anchor can never gather `f+1` votes later.
     pub fn order(&mut self) -> Vec<Hash> {
         let n = self.validators.len();
         let need_votes = max_faulty(n) + 1;
         let eligible = self.eligible();
         let mut fresh = Vec::new();
-        let even_rounds: Vec<u64> = self.rounds.keys().copied().filter(|r| r % 2 == 0).collect();
+        let mut last = self.last_committed_round();
+        let even_rounds: Vec<u64> = self
+            .rounds
+            .keys()
+            .copied()
+            .filter(|r| r % 2 == 0 && last.is_none_or(|l| *r > l))
+            .collect();
         for r in even_rounds {
-            let Some(&anchor) = self.slots.get(&(r, self.leader(r))) else {
+            let Some(anchor) = self.anchor_at(r) else {
                 continue;
             };
             if self.ordered_set.contains(&anchor) || !eligible.contains(&anchor) {
@@ -451,12 +462,74 @@ impl Dag {
                         && self.vertices[*id].parents.binary_search(&anchor).is_ok()
                 })
                 .count();
-            if votes >= need_votes {
-                fresh.extend(self.commit_history(anchor, &eligible));
+            if votes < need_votes {
+                continue;
             }
+            // walk back to the last committed round, keeping each anchor the head reaches
+            let mut chain = vec![anchor];
+            let mut head = anchor;
+            let lowest = last.map_or(self.floor, |l| l + 2);
+            let mut back = r;
+            while back >= lowest + 2 {
+                back -= 2;
+                let Some(prev) = self.anchor_at(back) else {
+                    continue;
+                };
+                if !self.ordered_set.contains(&prev) && self.reaches(head, prev) {
+                    chain.push(prev);
+                    head = prev;
+                }
+            }
+            for a in chain.into_iter().rev() {
+                fresh.extend(self.commit_history(a, &eligible));
+            }
+            last = Some(r);
         }
         self.ordered.extend(fresh.iter().copied());
         fresh
+    }
+
+    /// The anchor of an even round, if its leader's vertex is held.
+    fn anchor_at(&self, round: u64) -> Option<Hash> {
+        self.slots.get(&(round, self.leader(round))).copied()
+    }
+
+    /// Highest even round whose anchor is ordered. Every ordered vertex lies in
+    /// the history of a committed anchor at its round or above, so this is the
+    /// round of the last committed anchor, and it survives a restore.
+    fn last_committed_round(&self) -> Option<u64> {
+        self.rounds
+            .keys()
+            .rev()
+            .copied()
+            .filter(|r| r % 2 == 0)
+            .find(|r| {
+                self.anchor_at(*r)
+                    .is_some_and(|a| self.ordered_set.contains(&a))
+            })
+    }
+
+    /// True when `to` is `from` or one of its ancestors among the held vertices.
+    fn reaches(&self, from: Hash, to: Hash) -> bool {
+        let Some(target) = self.vertices.get(&to) else {
+            return false;
+        };
+        let mut stack = vec![from];
+        let mut seen = BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if id == to {
+                return true;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(v) = self.vertices.get(&id) {
+                if v.round > target.round {
+                    stack.extend(v.parents.iter().copied());
+                }
+            }
+        }
+        false
     }
 
     fn commit_history(&mut self, anchor: Hash, eligible: &BTreeSet<Hash>) -> Vec<Hash> {
@@ -737,6 +810,187 @@ mod tests {
             dag.order().len(),
             1,
             "two votes commit the anchor; its history is itself"
+        );
+    }
+
+    /// Rounds 0..=5 where the round-2 anchor (kps[2]) leaves out kps[3]'s round-1
+    /// vertex, gets exactly two votes (kps[0], kps[2]), and every round-4 vertex
+    /// points at the round-3 vertices of kps[0], kps[1] and kps[3]. So the second
+    /// vote is not in the round-4 anchor's history.
+    fn two_vote_anchor_dag(kps: &[Keypair]) -> Vec<Vec<Vertex>> {
+        let mut rounds: Vec<Vec<Vertex>> = Vec::new();
+        for r in 0..3u64 {
+            let prev: Vec<Hash> = if r == 0 {
+                vec![]
+            } else {
+                rounds[r as usize - 1].iter().map(|v| v.id()).collect()
+            };
+            let now = (0..4)
+                .map(|i| {
+                    let mut ps = prev.clone();
+                    if r == 2 && i == 2 {
+                        ps.retain(|h| *h != rounds[1][3].id());
+                    }
+                    Vertex::sign(&kps[i], r, ps, payload(r, i))
+                })
+                .collect();
+            rounds.push(now);
+        }
+        let r2: Vec<Hash> = rounds[2].iter().map(|v| v.id()).collect();
+        let others: Vec<Hash> = r2.iter().copied().filter(|h| *h != r2[2]).collect();
+        let r3 = (0..4)
+            .map(|i| {
+                let ps = if i == 0 || i == 2 {
+                    r2.clone()
+                } else {
+                    others.clone()
+                };
+                Vertex::sign(&kps[i], 3, ps, payload(3, i))
+            })
+            .collect();
+        rounds.push(r3);
+        let r4_parents = vec![rounds[3][0].id(), rounds[3][1].id(), rounds[3][3].id()];
+        rounds.push(
+            (0..4)
+                .map(|i| Vertex::sign(&kps[i], 4, r4_parents.clone(), payload(4, i)))
+                .collect(),
+        );
+        let r4: Vec<Hash> = rounds[4].iter().map(|v| v.id()).collect();
+        rounds.push(
+            (0..4)
+                .map(|i| Vertex::sign(&kps[i], 5, r4.clone(), payload(5, i)))
+                .collect(),
+        );
+        rounds
+    }
+
+    /// One node sees the round-2 anchor direct before round 4 exists. Another only
+    /// gets the second vote after the round-4 anchor is direct, so it commits the
+    /// round-2 anchor indirectly. Both must emit the same sequence.
+    #[test]
+    fn the_sequence_does_not_depend_on_when_a_vote_arrives() {
+        let kps = keys(4);
+        let rs = two_vote_anchor_dag(&kps);
+        let mut early = dag_for(&kps);
+        for r in &rs[..4] {
+            feed(&mut early, r);
+        }
+        early.order();
+        assert!(
+            early.ordered().contains(&rs[2][2].id()),
+            "the round-2 anchor is direct here"
+        );
+        for r in &rs[4..] {
+            feed(&mut early, r);
+        }
+        early.order();
+
+        let mut late = dag_for(&kps);
+        for r in &rs[..3] {
+            feed(&mut late, r);
+        }
+        feed(
+            &mut late,
+            &[rs[3][0].clone(), rs[3][1].clone(), rs[3][3].clone()],
+        );
+        for r in &rs[4..] {
+            feed(&mut late, r);
+        }
+        late.order();
+        feed(&mut late, &rs[3][2..3]);
+        late.order();
+
+        let mut whole = dag_for(&kps);
+        for r in &rs {
+            feed(&mut whole, r);
+        }
+        whole.order();
+
+        assert!(early.ordered().len() > 8);
+        assert_eq!(
+            late.ordered(),
+            early.ordered(),
+            "a late vote changed the sequence"
+        );
+        assert_eq!(
+            whole.ordered(),
+            early.ordered(),
+            "ordering everything at once changed the sequence"
+        );
+    }
+
+    /// An anchor the next committed anchor does not reach is skipped for good, and
+    /// a later vote for it does not bring it back ahead of what is already ordered.
+    #[test]
+    fn an_anchor_the_next_commit_does_not_reach_is_skipped() {
+        let kps = keys(4);
+        let mut rounds: Vec<Vec<Vertex>> = Vec::new();
+        for r in 0..2u64 {
+            let prev: Vec<Hash> = if r == 0 {
+                vec![]
+            } else {
+                rounds[0].iter().map(|v| v.id()).collect()
+            };
+            rounds.push(
+                (0..4)
+                    .map(|i| Vertex::sign(&kps[i], r, prev.clone(), payload(r, i)))
+                    .collect(),
+            );
+        }
+        let r1: Vec<Hash> = rounds[1].iter().map(|v| v.id()).collect();
+        rounds.push(
+            (0..4)
+                .map(|i| Vertex::sign(&kps[i], 2, r1.clone(), payload(2, i)))
+                .collect(),
+        );
+        let r2: Vec<Hash> = rounds[2].iter().map(|v| v.id()).collect();
+        let anchor2 = r2[2];
+        let others: Vec<Hash> = r2.iter().copied().filter(|h| *h != anchor2).collect();
+        // only kps[2] votes for the round-2 anchor; nobody in round 4 points at that vote
+        let r3: Vec<Vertex> = (0..4)
+            .map(|i| {
+                Vertex::sign(
+                    &kps[i],
+                    3,
+                    if i == 2 { r2.clone() } else { others.clone() },
+                    payload(3, i),
+                )
+            })
+            .collect();
+        let r3_others: Vec<Hash> = [0usize, 1, 3].iter().map(|&i| r3[i].id()).collect();
+        let r4: Vec<Vertex> = (0..4)
+            .map(|i| Vertex::sign(&kps[i], 4, r3_others.clone(), payload(4, i)))
+            .collect();
+        let r4_ids: Vec<Hash> = r4.iter().map(|v| v.id()).collect();
+        let r5: Vec<Vertex> = (0..4)
+            .map(|i| Vertex::sign(&kps[i], 5, r4_ids.clone(), payload(5, i)))
+            .collect();
+
+        let mut dag = dag_for(&kps);
+        for r in &rounds {
+            feed(&mut dag, r);
+        }
+        feed(&mut dag, &[r3[0].clone(), r3[1].clone(), r3[3].clone()]);
+        feed(&mut dag, &r4);
+        feed(&mut dag, &r5);
+        dag.order();
+        let before = dag.ordered().to_vec();
+        let pos = |id: &Hash| before.iter().position(|x| x == id);
+        assert!(pos(&r4[0].id()).is_some(), "the round-4 anchor commits");
+        assert!(
+            pos(&anchor2).is_none(),
+            "the round-4 anchor does not reach it, so it is skipped"
+        );
+        feed(&mut dag, &r3[2..3]);
+        dag.order();
+        assert!(
+            !dag.ordered().contains(&anchor2),
+            "a late vote does not commit a skipped anchor"
+        );
+        assert_eq!(
+            &dag.ordered()[..before.len()],
+            before.as_slice(),
+            "a late vote never rewrites the prefix"
         );
     }
 
