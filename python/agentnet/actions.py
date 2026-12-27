@@ -22,10 +22,27 @@ class AddValidator:
     reason: str = ""
 
 
-Action = SetFeeFloor | RemoveValidator | AddValidator
-"""Everything an agent may propose. Adding a kind here means adding a rule
-for it in :class:`agentnet.policy.Policy` and a case in the Rust
-``GovAction`` too: unknown kinds are rejected."""
+@dataclass(frozen=True)
+class AllowValidator:
+    """Put an address on the on-chain allowlist that ``AddValidator`` checks.
+    Only a human operator may propose it; the policy refuses it from agents."""
+
+    address: str
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class DisallowValidator:
+    """Take an address off the on-chain allowlist."""
+
+    address: str
+    reason: str = ""
+
+
+Action = SetFeeFloor | RemoveValidator | AddValidator | AllowValidator | DisallowValidator
+"""Every governance action. Adding a kind here means adding a rule for it in
+:class:`agentnet.policy.Policy` and a case in the Rust ``GovAction`` too:
+unknown kinds are rejected."""
 
 
 def action_to_dict(action: Action) -> dict[str, Any]:
@@ -38,6 +55,10 @@ def action_to_dict(action: Action) -> dict[str, Any]:
         return {"kind": "remove_validator", "address": action.address}
     if isinstance(action, AddValidator):
         return {"kind": "add_validator", "address": action.address}
+    if isinstance(action, AllowValidator):
+        return {"kind": "allow_validator", "address": action.address}
+    if isinstance(action, DisallowValidator):
+        return {"kind": "disallow_validator", "address": action.address}
     raise TypeError(f"unsupported action {action!r}")
 
 
@@ -49,4 +70,8 @@ def action_from_dict(d: dict[str, Any]) -> Action:
         return RemoveValidator(str(d["address"]))
     if kind == "add_validator":
         return AddValidator(str(d["address"]))
+    if kind == "allow_validator":
+        return AllowValidator(str(d["address"]))
+    if kind == "disallow_validator":
+        return DisallowValidator(str(d["address"]))
     raise ValueError(f"unknown governance action kind {kind!r}")

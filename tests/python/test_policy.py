@@ -1,8 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from conftest import VALS
 
-from agentnet import AddValidator, Policy, PolicyLimits, RemoveValidator, SetFeeFloor
+from agentnet import (
+    AddValidator,
+    AllowValidator,
+    DisallowValidator,
+    Policy,
+    PolicyLimits,
+    RemoveValidator,
+    SetFeeFloor,
+)
 
 
 def test_fee_bounds_and_step(metrics):
@@ -33,10 +43,30 @@ def test_removal_keeps_min_set(metrics):
 
 def test_add_requires_allowlist(metrics):
     new = "ab" * 32
-    assert not Policy().review(AddValidator(new), metrics, 0).approved
+    on_chain = replace(metrics, validator_allowlist=(new,))
+    assert not Policy().review(AddValidator(new), on_chain, 0).approved
     p = Policy(PolicyLimits(validator_allowlist=frozenset({new})))
-    assert p.review(AddValidator(new), metrics, 0).approved
-    assert not p.review(AddValidator(VALS[0]), metrics, 0).approved
+    assert p.review(AddValidator(new), on_chain, 0).approved
+    assert not p.review(AddValidator(VALS[0]), on_chain, 0).approved
+    # the chain would refuse it too, so the policy refuses it early
+    d = p.review(AddValidator(new), metrics, 0)
+    assert not d.approved and "on-chain" in d.reason
+
+
+def test_chain_limits_apply_even_with_a_looser_policy(metrics):
+    loose = Policy(PolicyLimits(min_validators=1))
+    four = replace(metrics, validators=VALS[:4])
+    d = loose.review(RemoveValidator(VALS[0]), four, 0)
+    assert not d.approved and "below 4" in d.reason
+    windowed = replace(metrics, last_removal_height=9, removal_window_blocks=100)
+    d = loose.review(RemoveValidator(VALS[0]), windowed, 0)
+    assert not d.approved and "removal window" in d.reason
+
+
+def test_agents_cannot_change_the_allowlist(metrics):
+    for action in (AllowValidator("ab" * 32), DisallowValidator("ab" * 32)):
+        d = Policy().review(action, metrics, 0)
+        assert not d.approved and "human operator" in d.reason
 
 
 def test_unknown_action_rejected(metrics):

@@ -217,6 +217,71 @@ impl Node {
         out
     }
 
+    /// Puts back vertices from [`Node::take_fresh`] that could not be stored,
+    /// ahead of any stored since, so the next call returns them again in order.
+    pub fn requeue_fresh(&mut self, mut vertices: Vec<Vertex>) {
+        vertices.append(&mut self.fresh);
+        self.fresh = vertices;
+    }
+
+    /// Puts back certificates from [`Node::take_fresh_certs`] that could not
+    /// be stored, ahead of any accepted since.
+    pub fn requeue_fresh_certs(&mut self, mut certs: Vec<CertRecord>) {
+        certs.append(&mut self.fresh_certs);
+        self.fresh_certs = certs;
+    }
+
+    /// Own checkpoint votes signed since the last call. Store them durably
+    /// before sending anything; on failure hand them back with
+    /// [`Node::requeue_unsaved_votes`].
+    pub fn take_unsaved_votes(&mut self) -> Vec<Vote> {
+        self.fin.take_unsaved()
+    }
+
+    pub fn requeue_unsaved_votes(&mut self, votes: Vec<Vote>) {
+        self.fin.requeue_unsaved(votes);
+    }
+
+    /// Whether an own checkpoint vote is signed but not stored yet. While it
+    /// is, no checkpoint vote or certificate may be sent.
+    pub fn has_unsaved_votes(&self) -> bool {
+        self.fin.has_unsaved()
+    }
+
+    /// Own checkpoint votes held, for rewriting the stored list after a cut.
+    pub fn own_checkpoint_votes(&self) -> Vec<Vote> {
+        self.fin.own_votes()
+    }
+
+    /// Puts back an own checkpoint vote stored before a restart. Call after
+    /// the snapshot is restored and before anything is ordered.
+    pub fn restore_own_vote(&mut self, vote: Vote) -> bool {
+        self.fin.restore_own_vote(vote)
+    }
+
+    /// Times this node computed a checkpoint digest other than the one it
+    /// signed at that height, and refused to sign it.
+    pub fn checkpoint_conflicts(&self) -> u64 {
+        self.fin.conflicts()
+    }
+
+    /// Whether this node stopped ordering because a quorum certificate
+    /// disagreed with its own checkpoint digest (fail-stop).
+    pub fn halted(&self) -> bool {
+        self.fin.mismatch().is_some()
+    }
+
+    /// The certificate that disagreed with this node's digest, if any.
+    pub fn digest_mismatch(&self) -> Option<&crate::finality::Mismatch> {
+        self.fin.mismatch()
+    }
+
+    /// Metric `finality_digest_mismatch`: certificates that disagreed with
+    /// this node's own digest.
+    pub fn finality_digest_mismatch(&self) -> u64 {
+        self.fin.mismatches()
+    }
+
     /// Every vertex held, parents before children, for rewriting the vertex log.
     pub fn held_vertices(&self) -> Vec<Vertex> {
         self.dag.in_round_order().cloned().collect()
@@ -368,14 +433,21 @@ impl Node {
     /// prefix reaches a multiple of [`CHECKPOINT_EVERY`]. Runs from `tick`, so a
     /// node that orders later than its peers still votes; nothing has to call it.
     fn checkpoint_step(&mut self) -> Vec<Envelope> {
-        self.order();
         let mut out = Vec::new();
+        if self.halted() {
+            return out;
+        }
+        self.order();
         while self.chained < self.dag.ordered_len() {
             let id = self.dag.ordered_at(self.chained);
             self.acc = chain_extend(&self.acc, &id);
             self.chained += 1;
             let h = self.chained as u64;
             if h.is_multiple_of(CHECKPOINT_EVERY) {
+                if self.fin.note_local(h, self.acc).is_err() {
+                    // a quorum certified another prefix: stop here
+                    return out;
+                }
                 if let Some(vote) = self.fin.sign(&self.kp, h, self.acc) {
                     out.extend(self.broadcast(Message::CheckpointVote(vote.clone())));
                     if let Some(cert) = self.fin.add_vote(vote) {
@@ -404,7 +476,11 @@ impl Node {
     }
 
     /// Orders the DAG. Every vertex with a certificate counts as certified.
+    /// Orders nothing once the node is halted (see [`Node::halted`]).
     pub fn order(&mut self) -> Vec<Hash> {
+        if self.halted() {
+            return Vec::new();
+        }
         for id in self.certs.keys() {
             self.dag.certify(*id);
         }
@@ -498,9 +574,12 @@ impl Node {
                 msg: Message::Request(ids.clone()),
             }));
         }
-        // checkpoints: re-send our votes until certified, and the certificates we hold
-        for vote in self.fin.pending_own_votes() {
-            out.extend(self.broadcast(Message::CheckpointVote(vote)));
+        // checkpoints: re-send our votes until certified, and the certificates we
+        // hold. A halted node sends no vote: its own prefix is in doubt.
+        if !self.halted() {
+            for vote in self.fin.pending_own_votes() {
+                out.extend(self.broadcast(Message::CheckpointVote(vote)));
+            }
         }
         // Certificates go out again in rotating windows. Only the author can certify
         // its own vertex, so if the author crashed after some nodes got the
@@ -1278,5 +1357,56 @@ mod tests {
             back.dag().ordered_from(back.dag().base()),
             nodes[0].dag().ordered_from(nodes[0].dag().base())
         );
+    }
+
+    /// R6: with no quorum alive no checkpoint certifies, so a node holds
+    /// digests of its own. A certificate with a full quorum of valid
+    /// signatures on another digest is not FINAL for it, is counted, and the
+    /// node stops ordering and signing (fail-stop).
+    #[test]
+    fn a_quorum_certificate_on_another_digest_halts_the_node() {
+        let mut run = run(4, 8, 0, 7, Fault::Crash { k: 2 });
+        let i = run.live[0];
+        let ordered = run.nodes[i].dag().ordered().len() as u64;
+        assert!(
+            ordered >= CHECKPOINT_EVERY,
+            "nothing ordered to compare with"
+        );
+        assert_eq!(
+            run.nodes[i].final_height(),
+            0,
+            "no quorum, so nothing certified"
+        );
+        let h = CHECKPOINT_EVERY;
+        let wrong = Hash::digest(b"a prefix this node never ordered");
+        let cert = CheckpointCert {
+            height: h,
+            digest: wrong,
+            signers: run.kps[..3]
+                .iter()
+                .map(|k| {
+                    (
+                        k.address(),
+                        k.sign(&crate::finality::checkpoint_bytes(h, &wrong)),
+                    )
+                })
+                .collect(),
+        };
+        assert!(cert.verify(&set_of(&run.kps)), "a valid quorum certificate");
+        let from = run.kps[1].address();
+        run.nodes[i].handle(from, Message::CheckpointCert(cert));
+        let node = &mut run.nodes[i];
+        assert_eq!(node.final_height(), 0, "not FINAL");
+        assert_eq!(node.finality_digest_mismatch(), 1);
+        assert!(node.halted());
+        assert_eq!(node.digest_mismatch().unwrap().certified, wrong);
+        // fail-stop: nothing more is ordered or signed
+        let before = node.dag().ordered().len();
+        assert!(node.order().is_empty());
+        let sent = node.tick();
+        assert!(sent
+            .iter()
+            .all(|e| !matches!(e.msg, Message::CheckpointVote(_))));
+        assert_eq!(node.dag().ordered().len(), before);
     }
 }

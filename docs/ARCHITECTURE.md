@@ -64,7 +64,7 @@ flowchart TB
         POL["Policy<br/>(giới hạn cứng)"]
         CO["Coordinator<br/>+ nhật ký kiểm toán"]
         AD1["VotingAdapter<br/>(trong tiến trình)"]
-        AD2["NodeVotingAdapter + NodeClient<br/>(mạng thật)"]
+        AD2["NodeProposalAdapter + NodeClient<br/>(mạng thật: node ký)"]
         SIM["sim.py<br/>(mô phỏng cục bộ)"]
         AG -- "đề xuất Action" --> CO
         CO -- "review()" --> POL
@@ -458,9 +458,13 @@ một peer hoàn tất `hello`, để đồng bộ trước khi xây trên đỉ
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:7000` | Địa chỉ lắng nghe. |
 | `--peer` | — | Peer cần kết nối, dạng `ip:port` hoặc `host:port` (ví dụ tên service Docker); lặp lại được. Node tự kết nối lại và phân giải lại tên ở mỗi lần kết nối. |
-| `--validators` | `v0,v1,v2` | Nhãn các validator theo thứ tự lịch; phải giống nhau trên mọi node. |
-| `--key` | — | Nhãn khóa của node này; bỏ trống để chạy node chỉ theo dõi chuỗi. |
-| `--alloc` | `alice=1000000` | Số dư genesis dạng `NHÃN=SỐ_LƯỢNG` (lặp lại được). |
+| `--validators-file` | — (bắt buộc) | Khóa công khai của các validator theo thứ tự lịch, mỗi dòng `HEX` hoặc `TÊN HEX`; phải giống nhau trên mọi node. |
+| `--key-file` | — | Khóa bí mật của node này (32 byte, dạng thô hoặc hex, quyền `0600`); bỏ trống để chạy node chỉ theo dõi chuỗi. |
+| `--alloc` | — | Số dư genesis dạng `ĐỊA_CHỈ=SỐ_LƯỢNG` (lặp lại được). |
+| `--min-validators`, `--removal-window-blocks`, `--allow-validator` | `4`, `100`, — | Giới hạn governance trong genesis, mọi node đều kiểm (mục 3). |
+| `--agent-token-file` | — | Token agent gửi kèm `propose_action` (quyền `0600`); thiếu thì node từ chối mọi đề xuất của agent. |
+| `--approvers-file`, `--approvals-needed` | —, đa số | Người duyệt mà thay đổi tập validator cần chữ ký. |
+| `--audit-log` | `DATA_DIR/audit.jsonl` | Mỗi đề xuất của agent một dòng JSON. |
 | `--slot-ms` | `1000` | Độ dài slot; thuộc genesis nên phải giống nhau trên mọi node. |
 | `--fee-floor` | `1` | Phí tối thiểu ban đầu. |
 | `--data-dir` | — | Giữ khối ở đây qua các lần khởi động lại (mục 4.6). |
@@ -468,8 +472,10 @@ một peer hoàn tất `hello`, để đồng bộ trước khi xây trên đỉ
 
 Node dừng khi nhận Ctrl-C và SIGTERM, tín hiệu mà `docker stop` gửi.
 
-Khóa dẫn xuất từ nhãn (`insecure_from_label`) **chỉ dùng cho mạng phát
-triển**: ai biết nhãn đều ký được.
+`agentnet-node keygen --out DIR TÊN...` tạo file khóa (quyền `0600`, không
+bao giờ ghi đè) và file validators; `agentnet-node approve` ký một phê duyệt
+của người. Binary node không thể dẫn xuất khóa từ nhãn: hàm đó chỉ có trong
+test và trong bản build Python `insecure-sim`.
 
 ---
 
@@ -481,9 +487,10 @@ JSON, giúp lớp bọc mỏng; phía Python tự phân tích JSON thành datacl
 
 | Đối tượng | API chính |
 | --- | --- |
-| `Keypair` | `from_seed(bytes32)`, `insecure_from_label(str)`, `.address` |
+| `Keypair` | `from_seed(bytes32)`, `insecure_from_label(str)`, `.address`. Chỉ có trong bản build mô phỏng (`insecure-sim`). |
 | `Chain` | `Chain(validators, allocations, *, timestamp_ms, slot_ms, max_block_txs, mempool_size, fee_floor)`, `.height`, `.slot_ms`, `slot_owner(slot)`, `balance`, `nonce`, `submit_transfer`, `cast_vote(kp, action_json, expires_at)`, `submit_vote(vote_json)`, `produce_block` → JSON, `import_block(json)` → `"known"`/`"extended"`/`"reorg"`/`"side_chain"`, `block_json`, `metrics_json` |
-| `sign_vote(kp, action_json, expires_at)` | Trả về phiếu đã ký dạng JSON, sẵn sàng cho `submit_vote` của node. |
+| `sign_vote(kp, action_json, expires_at)` | Trả về phiếu đã ký dạng JSON. Chỉ có trong bản build mô phỏng, cũng như `submit_transfer`, `cast_vote` và `produce_block`. |
+| `SIMULATION_BUILD` | `True` chỉ khi có feature `insecure-sim`. Bản build sản xuất không giữ khóa nào. |
 | `ChainError` | Lớp con của `ValueError`; mọi `ChainError` của Rust đều ánh xạ sang. |
 
 Kiểu cho mypy nằm ở `python/agentnet/_chain.pyi`.
@@ -571,7 +578,7 @@ nó ở trên (đa số tuyệt đối; tập validator không bao giờ rỗng)
 | Adapter | Nguồn | `apply` |
 | --- | --- | --- |
 | `VotingAdapter` | `agentnet._chain.Chain` trong cùng tiến trình | Bỏ phiếu của validator này bằng `cast_vote`. Dùng cho mô phỏng và kiểm thử. |
-| `NodeVotingAdapter` | `NodeClient` qua TCP tới node của nhà vận hành | Ký phiếu tại chỗ bằng `sign_vote` và gửi bằng `submit_vote`; node lan truyền tiếp. |
+| `NodeProposalAdapter` | `NodeClient` qua TCP tới node của nhà vận hành | Gửi hành động chưa ký bằng `propose_action` kèm token agent. Node kiểm token, giới hạn trên chuỗi và, với thay đổi tập validator, phê duyệt của người; rồi tự ký phiếu, ghi một dòng nhật ký kiểm toán và lan truyền phiếu. Python không bao giờ giữ khóa. |
 | `ObserverAdapter` | `NodeClient` tới node không phải validator | Ném `NotImplementedError` (**chế độ quan sát**): hành động được duyệt chỉ được ghi vào nhật ký, vì chỉ phiếu của validator mới được tính. |
 
 Cả hai adapter bỏ phiếu đều kế thừa `VoteCaster`: phiếu còn hiệu lực sẽ không

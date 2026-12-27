@@ -133,6 +133,11 @@ pub struct Equivocation {
     pub refused: Hash,
 }
 
+/// Rounds of evidence kept per validator at most: `evidence` holds at most
+/// `n * MAX_EVIDENCE_ROUNDS` entries, however many conflicting vertices
+/// arrive. Pruning cuts older rounds well before that in normal running.
+pub const MAX_EVIDENCE_ROUNDS: usize = 64;
+
 /// Quorum size for `n` validators: `n - floor((n-1)/3)`.
 pub fn quorum(n: usize) -> usize {
     n - (n.saturating_sub(1)) / 3
@@ -151,7 +156,12 @@ pub struct Dag {
     slots: BTreeMap<(u64, Address), Hash>,
     /// round -> ids of vertices in that round.
     rounds: BTreeMap<u64, Vec<Hash>>,
+    /// One entry per (round, author): the first conflicting pair seen. Later
+    /// conflicts in the same slot add nothing, and pruning cuts old rounds.
     evidence: Vec<Equivocation>,
+    evidence_slots: BTreeSet<(u64, Address)>,
+    /// Conflicts not recorded because `evidence` was full.
+    evidence_dropped: u64,
     /// The ordered ids from position `base` on. Ids before `base` were cut away
     /// after a checkpoint (see [`Dag::trim_ordered`]).
     ordered: Vec<Hash>,
@@ -175,6 +185,8 @@ impl Dag {
             slots: BTreeMap::new(),
             rounds: BTreeMap::new(),
             evidence: Vec::new(),
+            evidence_slots: BTreeSet::new(),
+            evidence_dropped: 0,
             ordered: Vec::new(),
             base: 0,
             ordered_set: BTreeSet::new(),
@@ -258,6 +270,8 @@ impl Dag {
             }
         }
         self.slots.retain(|(r, _), _| *r >= floor);
+        self.evidence.retain(|e| e.round >= floor);
+        self.evidence_slots.retain(|(r, _)| *r >= floor);
         self.floor = self.floor.max(floor);
         removed
     }
@@ -338,8 +352,27 @@ impl Dag {
         out
     }
 
+    /// Equivocations seen in the rounds still held: the first conflicting
+    /// pair per (round, author), oldest first.
     pub fn evidence(&self) -> &[Equivocation] {
         &self.evidence
+    }
+
+    /// Conflicts not recorded because the evidence list was full.
+    pub fn evidence_dropped(&self) -> u64 {
+        self.evidence_dropped
+    }
+
+    fn record_evidence(&mut self, e: Equivocation) {
+        if self.evidence_slots.contains(&(e.round, e.author)) {
+            return;
+        }
+        if self.evidence.len() >= self.validators.len() * MAX_EVIDENCE_ROUNDS {
+            self.evidence_dropped += 1;
+            return;
+        }
+        self.evidence_slots.insert((e.round, e.author));
+        self.evidence.push(e);
     }
 
     /// The committed sequence held, oldest first. Starts at [`Dag::base`]; without
@@ -368,7 +401,7 @@ impl Dag {
             return Ok(false);
         }
         if let Some(&kept) = self.slots.get(&(v.round, v.author)) {
-            self.evidence.push(Equivocation {
+            self.record_evidence(Equivocation {
                 round: v.round,
                 author: v.author,
                 kept,
@@ -1016,5 +1049,61 @@ mod tests {
             got, want,
             "stopping early never changes what has been emitted"
         );
+    }
+
+    /// R7: the same conflicting vertex sent 10,000 times, or 50 different
+    /// conflicting vertices for one slot, leave one entry; pruning the round
+    /// removes it.
+    #[test]
+    fn evidence_is_one_entry_per_slot_and_is_pruned() {
+        let kps = keys(4);
+        let mut dag = dag_for(&kps);
+        for v in full_dag(&kps, 3) {
+            dag.insert(v).unwrap();
+        }
+        let parents: Vec<Hash> = {
+            let mut p = dag.round_ids(0).to_vec();
+            p.sort();
+            p
+        };
+        let conflict = Vertex::sign(&kps[2], 1, parents.clone(), Hash::digest(b"other"));
+        for _ in 0..10_000 {
+            assert_eq!(dag.insert(conflict.clone()), Err(DagError::Equivocation));
+        }
+        assert_eq!(dag.evidence().len(), 1);
+        for k in 0..50u8 {
+            let v = Vertex::sign(&kps[2], 1, parents.clone(), Hash::digest(&[k]));
+            assert_eq!(dag.insert(v), Err(DagError::Equivocation));
+        }
+        assert_eq!(dag.evidence().len(), 1, "one entry per (round, author)");
+        assert_eq!(
+            dag.evidence()[0].refused,
+            conflict.id(),
+            "the first pair is kept"
+        );
+        dag.prune_below(2);
+        assert!(dag.evidence().is_empty(), "cut with its round");
+        // a conflict in a pruned round is not recorded again
+        assert!(dag.insert(conflict).is_err());
+        assert!(dag.evidence().is_empty());
+    }
+
+    #[test]
+    fn evidence_never_grows_past_its_bound() {
+        let kps = keys(4);
+        let mut dag = dag_for(&kps);
+        let rounds = MAX_EVIDENCE_ROUNDS as u64 + 4;
+        let honest = full_dag(&kps, rounds);
+        for v in &honest {
+            dag.insert(v.clone()).unwrap();
+        }
+        // every validator equivocates in every round
+        for v in &honest {
+            let kp = kps.iter().find(|k| k.address() == v.author).unwrap();
+            let twin = Vertex::sign(kp, v.round, v.parents.clone(), Hash::digest(b"twin"));
+            assert_eq!(dag.insert(twin), Err(DagError::Equivocation));
+        }
+        assert_eq!(dag.evidence().len(), kps.len() * MAX_EVIDENCE_ROUNDS);
+        assert_eq!(dag.evidence_dropped(), 4 * kps.len() as u64);
     }
 }

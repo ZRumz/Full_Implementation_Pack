@@ -15,6 +15,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
+use crate::agent::{AgentConfig, AgentGate, Approval, AuditEntry};
 use crate::protocol::{
     read_message, write_message, Message, NodeInfo, MAX_BLOCKS_PER_REPLY, PROTOCOL_VERSION,
 };
@@ -50,6 +51,9 @@ pub struct NodeConfig {
     /// Directory to keep blocks in across restarts. `None` keeps them in
     /// memory only.
     pub data_dir: Option<PathBuf>,
+    /// Take agent proposals and sign votes for them with `validator`.
+    /// `None` refuses every proposal.
+    pub agent: Option<AgentConfig>,
 }
 
 impl NodeConfig {
@@ -62,6 +66,7 @@ impl NodeConfig {
             validator: None,
             max_peers: 32,
             data_dir: None,
+            agent: None,
         }
     }
 }
@@ -94,6 +99,7 @@ struct Shared {
     /// hear from one before producing, so that after a restart it does not
     /// build on a stale tip.
     expects_peers: bool,
+    agent: Option<AgentGate>,
     tasks: Mutex<JoinSet<()>>,
 }
 
@@ -111,6 +117,11 @@ impl Node {
             }
             None => None,
         };
+        let agent = match (cfg.agent, &cfg.validator) {
+            (Some(a), Some(kp)) => Some(AgentGate::new(a, kp.clone())?),
+            (Some(_), None) => anyhow::bail!("agent proposals need a validator key to sign with"),
+            (None, _) => None,
+        };
         let listener = TcpListener::bind(cfg.listen).await?;
         let local_addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -126,6 +137,7 @@ impl Node {
             started_ms: now_ms(),
             store,
             expects_peers: !cfg.peers.is_empty() || !cfg.peer_hosts.is_empty(),
+            agent,
             tasks: Mutex::new(JoinSet::new()),
         });
         info!(%local_addr, genesis = %genesis, "node listening");
@@ -194,6 +206,28 @@ impl Node {
     /// Add a governance vote to the local pool and gossip it.
     pub fn submit_vote(&self, vote: GovVote) -> Result<Hash, ChainError> {
         self.shared.accept_vote(vote, None)
+    }
+
+    /// What a `ProposeAction` request does: check an agent's proposal and,
+    /// if it passes, sign and gossip this node's vote. Returns the vote id
+    /// or the reason for refusing.
+    pub fn propose_action(
+        &self,
+        token: &str,
+        action: chain_core::GovAction,
+        expires_at: u64,
+        approvals: &[Approval],
+    ) -> Result<Hash, String> {
+        self.shared.propose(token, action, expires_at, approvals)
+    }
+
+    /// Agent proposals this node has seen, oldest first (the last 256).
+    pub fn audit_log(&self) -> Vec<AuditEntry> {
+        self.shared
+            .agent
+            .as_ref()
+            .map(AgentGate::audit_log)
+            .unwrap_or_default()
     }
 }
 
@@ -334,6 +368,21 @@ impl Shared {
                     tx.try_send(reply).is_ok()
                 }
                 (
+                    _,
+                    Message::ProposeAction {
+                        token,
+                        action,
+                        expires_at,
+                        approvals,
+                    },
+                ) => {
+                    let reply = match self.propose(&token, action, expires_at, &approvals) {
+                        Ok(id) => Message::Submitted { id },
+                        Err(reason) => Message::Rejected { reason },
+                    };
+                    tx.try_send(reply).is_ok()
+                }
+                (
                     None,
                     Message::Hello {
                         version,
@@ -430,6 +479,7 @@ impl Shared {
             | Message::Metrics { .. }
             | Message::SubmitTx { .. }
             | Message::SubmitVote { .. }
+            | Message::ProposeAction { .. }
             | Message::Submitted { .. }
             | Message::Rejected { .. }
             | Message::GetNodeInfo
@@ -455,6 +505,44 @@ impl Shared {
             }
         }
         res
+    }
+
+    fn propose(
+        &self,
+        token: &str,
+        action: chain_core::GovAction,
+        expires_at: u64,
+        approvals: &[Approval],
+    ) -> Result<Hash, String> {
+        let Some(gate) = &self.agent else {
+            return Err(
+                "this node takes no agent proposals (start it with --agent-token-file)".into(),
+            );
+        };
+        let reviewed = {
+            let chain = self.chain();
+            gate.review(&chain, token, action, expires_at, approvals, now_ms())
+        };
+        match reviewed {
+            Ok(accepted) => {
+                let mut entry = accepted.entry;
+                let result = match self.accept_vote(accepted.vote, None) {
+                    Ok(id) => Ok(id),
+                    Err(e) => {
+                        entry.outcome = "rejected".into();
+                        entry.reason = Some(format!("vote not admitted: {e}"));
+                        Err(format!("vote not admitted: {e}"))
+                    }
+                };
+                gate.record(entry);
+                result
+            }
+            Err(entry) => {
+                let reason = entry.reason.clone().unwrap_or_default();
+                gate.record(*entry);
+                Err(reason)
+            }
+        }
     }
 
     fn accept_vote(&self, vote: GovVote, from: Option<u64>) -> Result<Hash, ChainError> {

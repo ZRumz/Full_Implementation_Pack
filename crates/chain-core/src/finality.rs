@@ -92,6 +92,18 @@ impl Cert {
     }
 }
 
+/// A quorum certificate whose digest differs from the one this node computed
+/// for the same height. With at most `f` faulty validators an honest quorum
+/// cannot certify a wrong digest, so this points at a bug or a bad restore on
+/// this node (or on more than `f` others): continuing would build on a
+/// prefix the network does not share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    pub height: u64,
+    pub local: Hash,
+    pub certified: Hash,
+}
+
 #[derive(Debug, Default)]
 pub struct Finality {
     set: Option<ValidatorSet>,
@@ -104,6 +116,21 @@ pub struct Finality {
     certs: BTreeMap<u64, Cert>,
     /// Certificates accepted since the last [`Finality::take_fresh`], for storing.
     fresh: Vec<Cert>,
+    /// Own votes signed but not yet on disk. While any is here, a node that
+    /// keeps a data dir sends no checkpoint message: see [`Finality::take_unsaved`].
+    unsaved: Vec<Vote>,
+    /// Digests this node computed itself at checkpoint heights, to compare
+    /// with certificates from peers.
+    local: BTreeMap<u64, Hash>,
+    /// The first certificate found to disagree with the local digest. Once
+    /// set, the node must stop ordering: see [`Finality::mismatch`].
+    mismatch: Option<Mismatch>,
+    /// How many certificates disagreed with the local digest.
+    mismatches: u64,
+    /// Times this node computed a digest different from one it signed at the
+    /// same height (for example after a restart that ordered differently).
+    /// It refused to sign; a non-zero count means a bug or a bad restore.
+    conflicts: u64,
     /// Lowest height still held. Heights below it were pruned after a snapshot
     /// and are neither signed nor accepted again.
     floor: u64,
@@ -130,19 +157,128 @@ impl Finality {
         std::mem::take(&mut self.fresh)
     }
 
+    /// Own votes signed since the last call, for storing before any of them
+    /// is sent. If storing fails, hand them back with
+    /// [`Finality::requeue_unsaved`]: until they are stored, the node must
+    /// send no checkpoint vote or certificate.
+    pub fn take_unsaved(&mut self) -> Vec<Vote> {
+        std::mem::take(&mut self.unsaved)
+    }
+
+    /// Puts back own votes that could not be stored.
+    pub fn requeue_unsaved(&mut self, mut votes: Vec<Vote>) {
+        votes.append(&mut self.unsaved);
+        self.unsaved = votes;
+    }
+
+    /// Whether an own vote is signed but not yet stored.
+    pub fn has_unsaved(&self) -> bool {
+        !self.unsaved.is_empty()
+    }
+
+    /// Own votes held, lowest height first, for rewriting the stored list
+    /// after a prune.
+    pub fn own_votes(&self) -> Vec<Vote> {
+        self.mine.values().cloned().collect()
+    }
+
+    /// Puts back an own vote stored before a restart, so this node never
+    /// signs another digest at its height. Returns false for a vote below the
+    /// floor, by another signer, or with a bad signature.
+    pub fn restore_own_vote(&mut self, vote: Vote) -> bool {
+        if vote.height < self.floor
+            || vote.signer != self.me()
+            || vote
+                .signer
+                .verify(
+                    &checkpoint_bytes(vote.height, &vote.digest),
+                    &vote.signature,
+                )
+                .is_err()
+        {
+            return false;
+        }
+        self.signed.entry(vote.height).or_insert(vote.digest);
+        self.mine.entry(vote.height).or_insert(vote);
+        true
+    }
+
+    /// The digest this node signed at `height`, if any.
+    pub fn signed_at(&self, height: u64) -> Option<Hash> {
+        self.signed.get(&height).copied()
+    }
+
+    /// See the `conflicts` field.
+    pub fn conflicts(&self) -> u64 {
+        self.conflicts
+    }
+
+    /// Records the digest this node computed at a checkpoint height. Fails if
+    /// a certificate held for that height certifies another digest; the
+    /// mismatch is kept and the caller must stop ordering.
+    pub fn note_local(&mut self, height: u64, digest: Hash) -> Result<(), Mismatch> {
+        if height < self.floor {
+            return Ok(());
+        }
+        self.local.insert(height, digest);
+        match self.certs.get(&height) {
+            Some(c) if c.digest != digest => {
+                let m = Mismatch {
+                    height,
+                    local: digest,
+                    certified: c.digest,
+                };
+                // the certificate is not FINAL for this node
+                self.certs.remove(&height);
+                self.record_mismatch(m.clone());
+                Err(m)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn record_mismatch(&mut self, m: Mismatch) {
+        self.mismatches += 1;
+        if self.mismatch.is_none() {
+            self.mismatch = Some(m);
+        }
+    }
+
+    /// The first certificate that disagreed with this node's own digest. Set
+    /// means fail-stop: order nothing more, sign nothing more.
+    pub fn mismatch(&self) -> Option<&Mismatch> {
+        self.mismatch.as_ref()
+    }
+
+    /// How many certificates disagreed with this node's own digest
+    /// (metric `finality_digest_mismatch`).
+    pub fn mismatches(&self) -> u64 {
+        self.mismatches
+    }
+
     /// Drops the signed digests, votes and certificates below `height`, and
     /// refuses heights below it from now on. The certificate at `height` is kept.
     pub fn prune_below(&mut self, height: u64) {
         self.floor = self.floor.max(height);
         self.signed.retain(|h, _| *h >= height);
         self.mine.retain(|h, _| *h >= height);
+        self.unsaved.retain(|v| v.height >= height);
+        self.local.retain(|h, _| *h >= height);
         self.votes.retain(|(h, _), _| *h >= height);
         self.certs.retain(|h, _| *h >= height);
     }
 
-    /// Signs `(height, digest)`, unless this node already signed a digest at that height.
+    /// Signs `(height, digest)`, unless this node already signed a digest at
+    /// that height. A different digest at a signed height is refused and
+    /// counted in [`Finality::conflicts`].
     pub fn sign(&mut self, kp: &Keypair, height: u64, digest: Hash) -> Option<Vote> {
-        if height < self.floor || self.signed.contains_key(&height) {
+        if height < self.floor {
+            return None;
+        }
+        if let Some(prev) = self.signed.get(&height) {
+            if *prev != digest {
+                self.conflicts += 1;
+            }
             return None;
         }
         self.signed.insert(height, digest);
@@ -154,6 +290,7 @@ impl Finality {
             signature,
         };
         self.mine.insert(height, vote.clone());
+        self.unsaved.push(vote.clone());
         Some(vote)
     }
 
@@ -210,12 +347,27 @@ impl Finality {
         self.store_cert(cert)
     }
 
+    /// Keeps a verified certificate. One for a height this node has computed
+    /// must carry the same digest; otherwise it is refused, counted and kept
+    /// as the mismatch (fail-stop). One for a height not computed yet is kept
+    /// as FINAL, as a node that is behind adopts it, and is checked by
+    /// [`Finality::note_local`] once this node gets there.
     fn store_cert(&mut self, cert: Cert) -> bool {
         if cert.height < self.floor
             || self.certs.contains_key(&cert.height)
             || !cert.verify(self.set())
         {
             return false;
+        }
+        if let Some(local) = self.local.get(&cert.height) {
+            if *local != cert.digest {
+                self.record_mismatch(Mismatch {
+                    height: cert.height,
+                    local: *local,
+                    certified: cert.digest,
+                });
+                return false;
+            }
         }
         self.certs.insert(cert.height, cert);
         true
@@ -348,5 +500,136 @@ mod tests {
             !wrong_height.verify(&set),
             "a signature for height 4 does not stand for height 8"
         );
+    }
+
+    /// R5: a vote signed before a restart is restored, and the node refuses
+    /// a different digest at that height afterwards.
+    #[test]
+    fn a_restored_vote_blocks_a_second_digest_at_its_height() {
+        let kps = keys(4);
+        let me = &kps[0];
+        let mut before = Finality::new(set_of(&kps), me.address());
+        let d1 = Hash::digest(b"order one");
+        let d2 = Hash::digest(b"order two");
+        let vote = before.sign(me, 8, d1).unwrap();
+        assert!(before.has_unsaved(), "signed, not stored yet");
+        let stored = before.take_unsaved();
+        assert_eq!(stored, vec![vote.clone()]);
+        assert!(!before.has_unsaved());
+
+        // restart: a fresh Finality, the stored vote put back
+        let mut after = Finality::new(set_of(&kps), me.address());
+        assert!(after.restore_own_vote(stored[0].clone()));
+        assert_eq!(after.signed_at(8), Some(d1));
+        assert_eq!(after.sign(me, 8, d2), None, "a second digest at height 8");
+        assert_eq!(after.conflicts(), 1, "the refusal is reported");
+        assert_eq!(
+            after.sign(me, 8, d1),
+            None,
+            "and the same one is not signed twice"
+        );
+        assert_eq!(after.conflicts(), 1);
+        assert_eq!(
+            after.pending_own_votes(),
+            vec![vote],
+            "the old vote is re-sent"
+        );
+        // another signer's vote, or a forged one, is not restored
+        let theirs = Finality::new(set_of(&kps), kps[1].address())
+            .sign(&kps[1], 9, d1)
+            .unwrap();
+        assert!(!after.restore_own_vote(theirs));
+        let mut forged = after.own_votes()[0].clone();
+        forged.digest = d2;
+        assert!(!Finality::new(set_of(&kps), me.address()).restore_own_vote(forged));
+    }
+
+    #[test]
+    fn requeued_votes_stay_unsent_and_prune_cuts_them() {
+        let kps = keys(4);
+        let me = &kps[0];
+        let mut f = Finality::new(set_of(&kps), me.address());
+        f.sign(me, 8, Hash::digest(b"a")).unwrap();
+        f.sign(me, 16, Hash::digest(b"b")).unwrap();
+        let votes = f.take_unsaved();
+        f.requeue_unsaved(votes); // storing failed
+        assert!(f.has_unsaved());
+        f.prune_below(16);
+        assert_eq!(
+            f.take_unsaved().len(),
+            1,
+            "the vote below the floor is gone"
+        );
+        assert_eq!(f.own_votes().len(), 1);
+        assert_eq!(f.own_votes()[0].height, 16);
+        assert!(
+            !f.restore_own_vote(
+                Finality::new(set_of(&kps), me.address())
+                    .sign(me, 8, Hash::digest(b"a"))
+                    .unwrap()
+            ),
+            "below the floor"
+        );
+    }
+
+    /// R6: a certificate with a valid quorum but another digest than the one
+    /// this node computed is not FINAL, is counted, and stops the node.
+    #[test]
+    fn a_certificate_for_another_digest_is_refused_and_stops_the_node() {
+        let kps = keys(4);
+        let set = set_of(&kps);
+        let ours = Hash::digest(b"our prefix");
+        let theirs = Hash::digest(b"their prefix");
+        let mut fin = Finality::new(set.clone(), kps[0].address());
+        fin.note_local(8, ours).unwrap();
+        let cert = Cert {
+            height: 8,
+            digest: theirs,
+            signers: kps[1..]
+                .iter()
+                .map(|k| (k.address(), k.sign(&checkpoint_bytes(8, &theirs))))
+                .collect(),
+        };
+        assert!(cert.verify(&set), "a full quorum of valid signatures");
+        assert!(!fin.add_cert(cert));
+        assert_eq!(fin.final_height(), 0);
+        assert_eq!(fin.mismatches(), 1);
+        assert_eq!(
+            fin.mismatch(),
+            Some(&Mismatch {
+                height: 8,
+                local: ours,
+                certified: theirs
+            })
+        );
+        assert!(fin.take_fresh().is_empty(), "nothing to store as FINAL");
+    }
+
+    #[test]
+    fn a_certificate_ahead_of_the_node_is_checked_when_it_gets_there() {
+        let kps = keys(4);
+        let set = set_of(&kps);
+        let good = Hash::digest(b"good");
+        let bad = Hash::digest(b"bad");
+        let cert_for = |h: u64, d: Hash| Cert {
+            height: h,
+            digest: d,
+            signers: kps[1..]
+                .iter()
+                .map(|k| (k.address(), k.sign(&checkpoint_bytes(h, &d))))
+                .collect(),
+        };
+        // kept while the node is behind, and fine once it agrees
+        let mut fin = Finality::new(set.clone(), kps[0].address());
+        assert!(fin.add_cert(cert_for(8, good)));
+        assert_eq!(fin.final_height(), 8);
+        assert_eq!(fin.note_local(8, good), Ok(()));
+        assert!(fin.mismatch().is_none());
+        // kept while behind, then found wrong: dropped and fail-stop
+        assert!(fin.add_cert(cert_for(12, bad)));
+        let m = fin.note_local(12, good).unwrap_err();
+        assert_eq!((m.local, m.certified), (good, bad));
+        assert_eq!(fin.final_height(), 8, "the wrong certificate is not FINAL");
+        assert_eq!(fin.mismatches(), 1);
     }
 }

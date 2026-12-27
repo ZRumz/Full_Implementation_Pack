@@ -127,3 +127,24 @@ def test_simulation_votes_out_the_offline_validator():
             assert any(isinstance(e.action, RemoveValidator) and e.applied for e in audit), addr
     # the chain never stalled: only the offline validator's slots were skipped
     assert chain.height >= 30
+
+
+def test_chain_refuses_a_removal_below_its_minimum_whatever_the_votes():
+    chain, by, *_ = _setup(n=4)
+    keys = list(by.values())
+    target = keys[3].address
+    action = json.dumps({"kind": "remove_validator", "address": target})
+    for k in keys:
+        chain.cast_vote(k, action, 10)
+    _produce(chain, by, 1)
+    m = ChainMetrics.from_json(chain.metrics_json())
+    assert target in m.validators and m.min_validators == 4
+    (ev,) = m.governance_events
+    assert not ev.enacted and "below the minimum of 4" in (ev.error or "")
+
+
+def test_only_a_simulation_build_holds_keys():
+    # this suite runs on the insecure-sim build; a production build has no
+    # Keypair at all (CI checks that build separately)
+    assert _chain.SIMULATION_BUILD
+    assert hasattr(_chain, "Keypair") and hasattr(_chain.Chain, "produce_block")

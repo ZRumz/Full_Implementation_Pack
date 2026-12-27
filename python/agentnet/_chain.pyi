@@ -1,5 +1,10 @@
 class ChainError(ValueError): ...
 
+#: True only in a build with the ``insecure-sim`` feature. Without it,
+#: ``Keypair``, ``sign_vote`` and the Chain methods that take a ``Keypair``
+#: do not exist, so no Python process can sign as a validator.
+SIMULATION_BUILD: bool
+
 class Keypair:
     @staticmethod
     def from_seed(seed: bytes) -> Keypair: ...
@@ -21,6 +26,9 @@ class Chain:
         max_block_txs: int = 500,
         mempool_size: int = 10_000,
         fee_floor: int = 1,
+        min_validators: int = 4,
+        removal_window_blocks: int = 100,
+        validator_allowlist: list[str] = ...,
     ) -> None: ...
     @property
     def height(self) -> int: ...

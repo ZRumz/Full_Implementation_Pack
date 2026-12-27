@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from agentnet.actions import Action, AddValidator, RemoveValidator, SetFeeFloor
+from agentnet.actions import (
+    Action,
+    AddValidator,
+    AllowValidator,
+    DisallowValidator,
+    RemoveValidator,
+    SetFeeFloor,
+)
 from agentnet.metrics import ChainMetrics
 
 
@@ -12,8 +19,10 @@ class PolicyLimits:
     max_fee_floor: int = 1_000
     #: A single change may at most multiply or divide the floor by this.
     max_fee_step_factor: float = 2.0
-    #: Never shrink the validator set below this many members.
-    min_validators: int = 3
+    #: Never shrink the validator set below this many members. The chain
+    #: enforces its own minimum too (``GovLimits::min_validators``, 4 by
+    #: default); the stricter of the two applies here.
+    min_validators: int = 4
     #: At most this many removals inside ``removal_window_ms``.
     max_removals_per_window: int = 1
     removal_window_ms: int = 60_000
@@ -31,8 +40,10 @@ class Decision:
 class Policy:
     """Hard limits every proposed action must pass.
 
-    The policy is deterministic and holds no model: it is the part of the
-    system that has to be right even when an agent is wrong or compromised.
+    The policy is deterministic and holds no model. It is an early filter:
+    the chain enforces the validator minimum, the removal window and the
+    allowlist itself when it enacts, so a vote signed outside this policy
+    still cannot break them.
     """
 
     limits: PolicyLimits = field(default_factory=PolicyLimits)
@@ -45,6 +56,8 @@ class Policy:
             return self._remove(action, metrics, now_ms)
         if isinstance(action, AddValidator):
             return self._add(action, metrics)
+        if isinstance(action, AllowValidator | DisallowValidator):
+            return Decision(False, "only a human operator may change the validator allowlist")
         return Decision(False, f"unknown action type {type(action).__name__}")
 
     def record_applied(self, action: Action, now_ms: int) -> None:
@@ -69,8 +82,13 @@ class Policy:
         lim = self.limits
         if a.address not in m.validators:
             return Decision(False, "not a validator")
-        if len(m.validators) - 1 < lim.min_validators:
-            return Decision(False, f"set would drop below {lim.min_validators} validators")
+        minimum = max(lim.min_validators, m.min_validators)
+        if len(m.validators) - 1 < minimum:
+            return Decision(False, f"set would drop below {minimum} validators")
+        if m.last_removal_height is not None and (
+            m.height + 1 < m.last_removal_height + m.removal_window_blocks
+        ):
+            return Decision(False, "the chain's removal window has not ended")
         recent = [t for t in self._removals_ms if now_ms - t < lim.removal_window_ms]
         if len(recent) >= lim.max_removals_per_window:
             return Decision(False, "removal rate limit reached")
@@ -81,4 +99,6 @@ class Policy:
             return Decision(False, "already a validator")
         if a.address not in self.limits.validator_allowlist:
             return Decision(False, "address is not on the validator allowlist")
+        if a.address not in m.validator_allowlist:
+            return Decision(False, "address is not on the on-chain validator allowlist")
         return Decision(True, "allowlisted")

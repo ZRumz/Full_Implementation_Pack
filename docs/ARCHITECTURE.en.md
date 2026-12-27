@@ -64,12 +64,12 @@ flowchart TB
         POL["Policy<br/>(hard limits)"]
         CO["Coordinator<br/>+ audit log"]
         AD1["VotingAdapter<br/>(in process)"]
-        AD2["NodeVotingAdapter + NodeClient<br/>(live network)"]
+        AD2["NodeProposalAdapter + NodeClient<br/>(live network: the node signs)"]
         SIM["sim.py<br/>(local simulation)"]
         AG -- "propose Action" --> CO
         CO -- "review()" --> POL
         CO -- "apply() = vote" --> AD1
-        CO -- "apply() = vote" --> AD2
+        CO -- "apply() = proposal" --> AD2
         SIM --> CO
     end
 
@@ -464,9 +464,13 @@ syncs before building on a stale tip of its own.
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:7000` | Listen address. |
 | `--peer` | — | Peer to dial, as `ip:port` or `host:port` (for example a Docker service name); repeatable. The node reconnects on its own and resolves the name again on every dial. |
-| `--validators` | `v0,v1,v2` | Validator labels in schedule order; must be the same on every node. |
-| `--key` | — | Label of this node's key; leave it out to run a node that only follows the chain. |
-| `--alloc` | `alice=1000000` | Genesis balance as `LABEL=AMOUNT` (repeatable). |
+| `--validators-file` | — (required) | Validators' public keys in schedule order, `HEX` or `NAME HEX` per line; must be the same on every node. |
+| `--key-file` | — | This node's secret key (32 bytes, raw or hex, mode `0600`); leave it out to run a node that only follows the chain. |
+| `--alloc` | — | Genesis balance as `ADDRESS=AMOUNT` (repeatable). |
+| `--min-validators`, `--removal-window-blocks`, `--allow-validator` | `4`, `100`, — | Genesis governance limits every node enforces (section 3). |
+| `--agent-token-file` | — | Token agents send with `propose_action` (mode `0600`); without it agent proposals are refused. |
+| `--approvers-file`, `--approvals-needed` | —, majority | Human approvers whose signatures a validator-set change needs. |
+| `--audit-log` | `DATA_DIR/audit.jsonl` | One JSON line per agent proposal. |
 | `--slot-ms` | `1000` | Slot length; part of the genesis, so the same on every node. |
 | `--fee-floor` | `1` | Initial fee floor. |
 | `--data-dir` | — | Keep blocks here across restarts (section 4.6). |
@@ -474,8 +478,10 @@ syncs before building on a stale tip of its own.
 
 The node stops on Ctrl-C and on SIGTERM, which is what `docker stop` sends.
 
-Keys derived from labels (`insecure_from_label`) are **for development
-networks only**: anyone who knows the label can sign.
+`agentnet-node keygen --out DIR NAME...` makes key files (mode `0600`,
+never overwritten) and a validators file; `agentnet-node approve` signs a
+human approval. The node binary cannot derive a key from a label: that
+helper exists only in tests and in the `insecure-sim` Python build.
 
 ---
 
@@ -488,9 +494,10 @@ dataclasses.
 
 | Object | Main API |
 | --- | --- |
-| `Keypair` | `from_seed(bytes32)`, `insecure_from_label(str)`, `.address` |
+| `Keypair` | `from_seed(bytes32)`, `insecure_from_label(str)`, `.address`. Simulation build (`insecure-sim`) only. |
 | `Chain` | `Chain(validators, allocations, *, timestamp_ms, slot_ms, max_block_txs, mempool_size, fee_floor)`, `.height`, `.slot_ms`, `slot_owner(slot)`, `balance`, `nonce`, `submit_transfer`, `cast_vote(kp, action_json, expires_at)`, `submit_vote(vote_json)`, `produce_block` → JSON, `import_block(json)` → `"known"`/`"extended"`/`"reorg"`/`"side_chain"`, `block_json`, `metrics_json` |
-| `sign_vote(kp, action_json, expires_at)` | Returns a signed vote as JSON, ready for a node's `submit_vote`. |
+| `sign_vote(kp, action_json, expires_at)` | Returns a signed vote as JSON. Simulation build only, like `submit_transfer`, `cast_vote` and `produce_block`. |
+| `SIMULATION_BUILD` | `True` only with the `insecure-sim` feature. A production build holds no keys. |
 | `ChainError` | Subclass of `ValueError`; every Rust `ChainError` maps to it. |
 
 Types for mypy live in `python/agentnet/_chain.pyi`.
@@ -579,7 +586,7 @@ on top (a strict majority; the set can never become empty).
 | Adapter | Source | `apply` |
 | --- | --- | --- |
 | `VotingAdapter` | `agentnet._chain.Chain` in the same process | Casts this validator's vote with `cast_vote`. Used for simulation and tests. |
-| `NodeVotingAdapter` | `NodeClient` over TCP to the operator's node | Signs the vote locally with `sign_vote` and sends it with `submit_vote`; the node gossips it. |
+| `NodeProposalAdapter` | `NodeClient` over TCP to the operator's node | Sends the action unsigned with `propose_action` and the agent token. The node checks the token, the on-chain limits and, for a validator-set change, human approvals; then it signs its own vote, writes an audit line and gossips the vote. Python never holds the key. |
 | `ObserverAdapter` | `NodeClient` to a node that is not a validator | Raises `NotImplementedError` (**observer mode**): approved actions are only logged, since only validators' votes count. |
 
 Both voting adapters derive from `VoteCaster`: a vote that is still live is

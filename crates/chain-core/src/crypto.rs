@@ -101,9 +101,17 @@ impl Keypair {
     }
 
     /// Deterministic key for tests and local simulations. Never use on a
-    /// real network: anyone can derive it from the label.
+    /// real network: anyone can derive it from the label. Only built for
+    /// tests and with the `insecure-labels` feature, so a release node
+    /// cannot reach it.
+    #[cfg(any(test, feature = "insecure-labels"))]
     pub fn insecure_from_label(label: &str) -> Self {
         Self::from_seed(Hash::digest(label.as_bytes()).0)
+    }
+
+    /// The 32-byte secret seed, for writing a key file. Never log it.
+    pub fn seed(&self) -> [u8; 32] {
+        self.signing.to_bytes()
     }
 
     pub fn address(&self) -> Address {

@@ -7,7 +7,14 @@ vote; the change happens only when a majority of validators votes for it.
 No agent, scripted or model-driven, can change the network on its own.
 """
 
-from agentnet.actions import Action, AddValidator, RemoveValidator, SetFeeFloor
+from agentnet.actions import (
+    Action,
+    AddValidator,
+    AllowValidator,
+    DisallowValidator,
+    RemoveValidator,
+    SetFeeFloor,
+)
 from agentnet.coordinator import AuditEntry, Coordinator
 from agentnet.metrics import ChainMetrics, GovEvent, PendingProposal
 from agentnet.policy import Decision, Policy, PolicyLimits
@@ -15,6 +22,8 @@ from agentnet.policy import Decision, Policy, PolicyLimits
 __all__ = [
     "Action",
     "AddValidator",
+    "AllowValidator",
+    "DisallowValidator",
     "AuditEntry",
     "ChainMetrics",
     "Coordinator",

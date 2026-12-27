@@ -95,7 +95,9 @@ async fn three_validators_agree_and_late_node_syncs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chain_survives_an_offline_validator_and_votes_it_out() {
-    let g = genesis(3);
+    let mut g = genesis(3);
+    // a three-node test chain: allow it to shrink to two
+    g.governance.min_validators = 2;
     // v2 never starts
     let a = start(&g, Some(0), vec![]).await;
     let b = start(&g, Some(1), vec![a.local_addr()]).await;

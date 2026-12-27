@@ -15,3 +15,10 @@ chain-core.workspace = true
 pyo3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+# Simulation helpers that hold keys in Python: label keys, signing votes,
+# producing blocks. Off in a production build, so no Python process can sign
+# as a validator. Tests and `agentnet.sim` build with it:
+#   MATURIN_PEP517_ARGS="--features insecure-sim" pip install -e ".[dev]"
+insecure-sim = ["chain-core/insecure-labels"]

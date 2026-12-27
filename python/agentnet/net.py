@@ -1,8 +1,13 @@
 """Talk to a running ``agentnet-node`` over its peer protocol.
 
 Frames are a 4-byte big-endian length followed by a JSON message tagged with
-``"type"``. Clients may read metrics, node info and blocks, and submit
-signed votes, without joining as a peer.
+``"type"``. Clients may read metrics, node info and blocks, submit signed
+transactions and votes, and send agent proposals, without joining as a peer.
+
+Agents hold no validator key. :class:`NodeProposalAdapter` sends each
+approved action to the validator's own node as an unsigned proposal; the
+node checks it (agent token, on-chain limits, human approvals for
+validator-set changes), signs its own vote and writes an audit line.
 """
 
 from __future__ import annotations
@@ -12,14 +17,11 @@ import json
 import socket
 import struct
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from agentnet.actions import Action
 from agentnet.adapter import VoteCaster
 from agentnet.metrics import ChainMetrics
-
-if TYPE_CHECKING:
-    from agentnet._chain import Keypair
 
 MAX_FRAME_BYTES = 4 * 1024 * 1024
 
@@ -107,7 +109,7 @@ def block_hash(header: dict[str, Any]) -> str:
 
 class NodeClient:
     """Client for one node: read metrics, node info and blocks, submit
-    signed votes. It never joins the network as a peer."""
+    signed votes and agent proposals. It never joins the network as a peer."""
 
     def __init__(self, host: str, port: int, timeout: float = 5.0) -> None:
         self.address = (host, port)
@@ -151,16 +153,42 @@ class NodeClient:
             raise SubmissionRejected(reply.get("reason", ""))
         return str(reply["id"])
 
+    def propose(
+        self,
+        token: str,
+        action_json: str,
+        expires_at: int,
+        approvals: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Ask the node to sign its own vote for an action. ``approvals`` are
+        human approvals (``agentnet-node approve`` output), needed for a
+        validator-set change. Returns the vote id; raises
+        :class:`SubmissionRejected` with the node's reason otherwise."""
+        reply = self._request(
+            {
+                "type": "propose_action",
+                "token": token,
+                "action": json.loads(action_json),
+                "expires_at": expires_at,
+                "approvals": approvals or [],
+            },
+            {"submitted", "rejected"},
+        )
+        if reply["type"] == "rejected":
+            raise SubmissionRejected(reply.get("reason", ""))
+        return str(reply["id"])
 
-class NodeVotingAdapter(VoteCaster):
-    """Agents of one validator acting on a live network: approved actions
-    become that validator's signed votes, submitted to its node and gossiped
-    from there."""
 
-    def __init__(self, client: NodeClient, voter: Keypair, ttl_blocks: int = 20) -> None:
+class NodeProposalAdapter(VoteCaster):
+    """Agents of one validator acting on a live network. An approved action
+    becomes a proposal to that validator's node, which checks it and signs
+    the vote with a key Python never sees. ``token`` is the node's agent
+    token (``--agent-token-file``)."""
+
+    def __init__(self, client: NodeClient, token: str, ttl_blocks: int = 20) -> None:
         super().__init__(ttl_blocks)
         self.client = client
-        self.voter = voter
+        self.token = token
 
     def metrics(self) -> ChainMetrics:
         return self.client.metrics()
@@ -169,9 +197,7 @@ class NodeVotingAdapter(VoteCaster):
         return self.client.metrics().height
 
     def _submit(self, action_json: str, expires_at: int) -> None:
-        from agentnet._chain import sign_vote
-
-        self.client.submit_vote(sign_vote(self.voter, action_json, expires_at))
+        self.client.propose(self.token, action_json, expires_at)
 
 
 class ObserverAdapter:

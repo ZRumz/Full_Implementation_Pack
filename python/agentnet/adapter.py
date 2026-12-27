@@ -50,7 +50,9 @@ class VoteCaster:
 
 class VotingAdapter(VoteCaster):
     """Votes on the in-process Rust ledger (``agentnet._chain.Chain``) with
-    one validator's key. Used by the simulator and tests."""
+    one validator's key held in Python. Simulation builds only (the
+    ``insecure-sim`` feature): used by the simulator and tests. On a live
+    network use :class:`agentnet.net.NodeProposalAdapter`."""
 
     def __init__(self, chain: object, voter: object, ttl_blocks: int = 20) -> None:
         super().__init__(ttl_blocks)

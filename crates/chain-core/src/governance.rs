@@ -3,6 +3,13 @@
 //! current validators has a live vote for it. Because enactment happens
 //! while a block is applied, every node makes the same change at the same
 //! height.
+//!
+//! A majority is not enough on its own. Every node also enforces the
+//! [`GovLimits`] fixed in the genesis when it enacts: the validator set never
+//! shrinks below `min_validators`, at most one validator is removed per
+//! `removal_window_blocks`, and only addresses on the on-chain allowlist can
+//! be added. These are the same limits the Python policy applies, but here
+//! they hold even for votes signed outside any policy.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,13 +27,56 @@ pub const MAX_VOTE_TTL: u64 = 1_000;
 pub const MAX_BLOCK_VOTES: usize = 64;
 /// Governance outcomes kept in state for agents and auditors to read.
 pub const MAX_GOV_EVENTS: usize = 32;
+/// Smallest validator set governance may leave: `n >= 3f + 1` with `f >= 1`.
+pub const DEFAULT_MIN_VALIDATORS: usize = 4;
+/// Blocks that must pass after one removal before the next is enacted.
+pub const DEFAULT_REMOVAL_WINDOW_BLOCKS: u64 = 100;
+
+/// Limits on governance that every node enforces while enacting. Part of the
+/// genesis: all nodes must use the same values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GovLimits {
+    /// A removal that would leave fewer validators than this is refused.
+    pub min_validators: usize,
+    /// After a removal enacted at height `h`, the next removal waits until
+    /// height `h + removal_window_blocks`.
+    pub removal_window_blocks: u64,
+    /// Addresses that `AddValidator` may add. Changed only by the
+    /// `AllowValidator` and `DisallowValidator` actions.
+    pub validator_allowlist: Vec<Address>,
+}
+
+impl Default for GovLimits {
+    fn default() -> Self {
+        GovLimits {
+            min_validators: DEFAULT_MIN_VALIDATORS,
+            removal_window_blocks: DEFAULT_REMOVAL_WINDOW_BLOCKS,
+            validator_allowlist: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GovAction {
-    SetFeeFloor { floor: u64 },
-    AddValidator { address: Address },
-    RemoveValidator { address: Address },
+    SetFeeFloor {
+        floor: u64,
+    },
+    AddValidator {
+        address: Address,
+    },
+    RemoveValidator {
+        address: Address,
+    },
+    /// Put an address on the allowlist `AddValidator` checks.
+    AllowValidator {
+        address: Address,
+    },
+    /// Take an address off that allowlist.
+    DisallowValidator {
+        address: Address,
+    },
 }
 
 impl GovAction {
@@ -45,8 +95,28 @@ impl GovAction {
                 out.push(3);
                 out.extend_from_slice(&address.0);
             }
+            GovAction::AllowValidator { address } => {
+                out.push(4);
+                out.extend_from_slice(&address.0);
+            }
+            GovAction::DisallowValidator { address } => {
+                out.push(5);
+                out.extend_from_slice(&address.0);
+            }
         }
         out
+    }
+
+    /// Bytes that identify the action inside other signed messages (for
+    /// example an approver's approval).
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        self.canonical_bytes()
+    }
+
+    /// Whether the action changes who validates: adding or removing a
+    /// validator, or changing which addresses may be added.
+    pub fn changes_validator_set(&self) -> bool {
+        !matches!(self, GovAction::SetFeeFloor { .. })
     }
 
     /// Identifies the proposal: votes for the same action count together.
@@ -120,6 +190,19 @@ pub struct GovEvent {
 pub struct Governance {
     pending: BTreeMap<Hash, Proposal>,
     events: Vec<GovEvent>,
+    limits: GovLimits,
+    allowlist: BTreeSet<Address>,
+    /// Height of the last enacted removal.
+    last_removal: Option<u64>,
+}
+
+/// Why an action cannot be enacted now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Never, as things stand: the proposal is dropped with an event.
+    Refused(String),
+    /// Not before `until`: the proposal stays pending while its votes live.
+    Deferred { until: u64 },
 }
 
 /// Votes needed to pass with `n` validators: a strict majority.
@@ -148,6 +231,98 @@ pub fn check_vote(v: &GovVote, validators: &ValidatorSet, height: u64) -> Result
 }
 
 impl Governance {
+    /// Governance for a new chain, with the genesis limits and allowlist.
+    pub fn new(limits: GovLimits) -> Self {
+        Governance {
+            allowlist: limits.validator_allowlist.iter().copied().collect(),
+            limits,
+            ..Default::default()
+        }
+    }
+
+    pub fn limits(&self) -> &GovLimits {
+        &self.limits
+    }
+
+    /// Addresses `AddValidator` may add, in address order.
+    pub fn allowlist(&self) -> impl Iterator<Item = &Address> {
+        self.allowlist.iter()
+    }
+
+    pub fn last_removal(&self) -> Option<u64> {
+        self.last_removal
+    }
+
+    /// Whether `action` could be enacted at `height` with `validators` in
+    /// force, under the on-chain limits. Nodes use it to refuse a proposal
+    /// before signing a vote; enactment applies the same rules.
+    pub fn check_action(
+        &self,
+        action: &GovAction,
+        validators: &ValidatorSet,
+        height: u64,
+    ) -> std::result::Result<(), Refusal> {
+        let refuse = |why: String| Err(Refusal::Refused(why));
+        match action {
+            GovAction::SetFeeFloor { floor } => {
+                if *floor == 0 {
+                    return refuse("the fee floor must be at least 1".into());
+                }
+            }
+            GovAction::AddValidator { address } => {
+                if validators.contains(address) {
+                    return refuse(format!("{address} is already a validator"));
+                }
+                if !self.allowlist.contains(address) {
+                    return refuse(format!(
+                        "{address} is not on the on-chain validator allowlist"
+                    ));
+                }
+            }
+            GovAction::RemoveValidator { address } => {
+                if !validators.contains(address) {
+                    return refuse(format!("{address} is not a validator"));
+                }
+                let min = self.limits.min_validators.max(1);
+                if validators.len() <= min {
+                    return refuse(format!(
+                        "removing it would leave {} validators, below the minimum of {min}",
+                        validators.len() - 1
+                    ));
+                }
+                if let Some(last) = self.last_removal {
+                    let until = last.saturating_add(self.limits.removal_window_blocks);
+                    if height < until {
+                        return Err(Refusal::Deferred { until });
+                    }
+                }
+            }
+            GovAction::AllowValidator { address } => {
+                if self.allowlist.contains(address) {
+                    return refuse(format!("{address} is already on the allowlist"));
+                }
+            }
+            GovAction::DisallowValidator { address } => {
+                if !self.allowlist.contains(address) {
+                    return refuse(format!("{address} is not on the allowlist"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a vote without checking its signature: lets tests drive
+    /// enactment through many random blocks without signing each vote.
+    #[cfg(test)]
+    fn record_unsigned(&mut self, action: &GovAction, voter: Address, expires_at: u64) {
+        let p = self.pending.entry(action.id()).or_insert_with(|| Proposal {
+            action: action.clone(),
+            votes: BTreeMap::new(),
+        });
+        let e = p.votes.entry(voter).or_insert(0);
+        *e = (*e).max(expires_at);
+    }
+
     pub fn pending(&self) -> impl Iterator<Item = &Proposal> {
         self.pending.values()
     }
@@ -201,9 +376,12 @@ impl Governance {
     }
 
     /// Enact every proposal that has a strict majority of live votes from
-    /// the validators in force for this block, then drop expired votes and
-    /// votes from validators no longer in the set. Proposals are handled in
-    /// id order, so every node reaches the same result.
+    /// the validators in force for this block and passes the on-chain
+    /// limits, then drop expired votes and votes from validators no longer
+    /// in the set. A proposal the limits refuse is dropped with an event; a
+    /// removal inside the removal window stays pending until the window
+    /// ends or its votes expire. Proposals are handled in id order, so every
+    /// node reaches the same result.
     pub fn enact(&mut self, height: u64, validators: &mut ValidatorSet, fee_floor: &mut u64) {
         let snapshot = validators.clone();
         let needed = votes_needed(snapshot.len());
@@ -214,22 +392,47 @@ impl Governance {
             .map(|(id, _)| *id)
             .collect();
         for id in ready {
+            // checked against the set as earlier proposals in this block left it
+            let check = self.check_action(&self.pending[&id].action, validators, height);
+            if let Err(Refusal::Deferred { .. }) = check {
+                continue;
+            }
             let p = self.pending.remove(&id).expect("ready proposal exists");
             let voters = live_voters(&p, &snapshot, height);
-            let result = match &p.action {
-                GovAction::SetFeeFloor { floor } => {
-                    *fee_floor = *floor;
-                    Ok(())
-                }
-                GovAction::AddValidator { address } => validators.add(*address),
-                GovAction::RemoveValidator { address } => validators.remove(address),
+            let result: std::result::Result<(), String> = match check {
+                Err(Refusal::Refused(why)) => Err(why),
+                Err(Refusal::Deferred { .. }) => unreachable!("deferred proposals stay pending"),
+                Ok(()) => match &p.action {
+                    GovAction::SetFeeFloor { floor } => {
+                        *fee_floor = *floor;
+                        Ok(())
+                    }
+                    GovAction::AddValidator { address } => {
+                        validators.add(*address).map_err(|e| e.to_string())
+                    }
+                    GovAction::RemoveValidator { address } => {
+                        let r = validators.remove(address).map_err(|e| e.to_string());
+                        if r.is_ok() {
+                            self.last_removal = Some(height);
+                        }
+                        r
+                    }
+                    GovAction::AllowValidator { address } => {
+                        self.allowlist.insert(*address);
+                        Ok(())
+                    }
+                    GovAction::DisallowValidator { address } => {
+                        self.allowlist.remove(address);
+                        Ok(())
+                    }
+                },
             };
             self.events.push(GovEvent {
                 height,
                 action: p.action,
                 voters,
                 enacted: result.is_ok(),
-                error: result.err().map(|e| e.to_string()),
+                error: result.err(),
             });
         }
         if self.events.len() > MAX_GOV_EVENTS {
@@ -377,7 +580,206 @@ mod tests {
         assert_eq!(vals.len(), 1);
         let ev = &g.events()[0];
         assert!(!ev.enacted);
-        assert!(ev.error.as_deref().unwrap().contains("must not be empty"));
+        assert!(ev.error.as_deref().unwrap().contains("below the minimum"));
+    }
+
+    fn vote_all(
+        g: &mut Governance,
+        keys: &[&Keypair],
+        act: &GovAction,
+        vals: &ValidatorSet,
+        h: u64,
+    ) {
+        let votes: Vec<_> = keys
+            .iter()
+            .map(|k| GovVote::new_signed(k, act.clone(), h + 50))
+            .collect();
+        g.record_votes(&votes, vals, h).unwrap();
+    }
+
+    #[test]
+    fn a_majority_cannot_remove_below_the_minimum() {
+        let k = kps(4);
+        let mut vals = set(&k);
+        let mut floor = 1;
+        let mut g = Governance::new(GovLimits::default());
+        let act = GovAction::RemoveValidator {
+            address: k[3].address(),
+        };
+        let all: Vec<&Keypair> = k.iter().collect();
+        vote_all(&mut g, &all, &act, &vals, 1);
+        g.enact(1, &mut vals, &mut floor);
+        assert_eq!(vals.len(), 4, "4 is the minimum, so nobody is removed");
+        let ev = &g.events()[0];
+        assert!(!ev.enacted);
+        assert_eq!(ev.voters.len(), 4);
+        assert!(
+            ev.error
+                .as_deref()
+                .unwrap()
+                .contains("below the minimum of 4"),
+            "{:?}",
+            ev.error
+        );
+        assert_eq!(g.pending().count(), 0, "a refused proposal is dropped");
+        assert!(matches!(
+            g.check_action(&act, &vals, 2),
+            Err(Refusal::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_second_removal_inside_the_window_waits() {
+        let k = kps(6);
+        let mut vals = set(&k);
+        let mut floor = 1;
+        let limits = GovLimits {
+            removal_window_blocks: 10,
+            ..GovLimits::default()
+        };
+        let mut g = Governance::new(limits);
+        let a = GovAction::RemoveValidator {
+            address: k[4].address(),
+        };
+        let b = GovAction::RemoveValidator {
+            address: k[5].address(),
+        };
+        let voters: Vec<&Keypair> = k[..4].iter().collect();
+        vote_all(&mut g, &voters, &a, &vals, 1);
+        vote_all(&mut g, &voters, &b, &vals, 1);
+        g.enact(1, &mut vals, &mut floor);
+        assert_eq!(vals.len(), 5, "only one removal per window");
+        assert_eq!(g.events().len(), 1);
+        assert_eq!(g.last_removal(), Some(1));
+        assert_eq!(g.pending().count(), 1, "the other one waits");
+        for h in 2..11 {
+            g.enact(h, &mut vals, &mut floor);
+            assert_eq!(vals.len(), 5, "still inside the window at {h}");
+        }
+        assert!(matches!(
+            g.check_action(&b, &vals, 10),
+            Err(Refusal::Deferred { until: 11 })
+        ));
+        g.enact(11, &mut vals, &mut floor);
+        assert_eq!(vals.len(), 4, "the window ended at height 11");
+        assert!(g.events().iter().all(|e| e.enacted));
+        assert_eq!(g.last_removal(), Some(11));
+    }
+
+    #[test]
+    fn only_allowlisted_addresses_are_added() {
+        let k = kps(4);
+        let mut vals = set(&k);
+        let mut floor = 1;
+        let newcomer = Keypair::insecure_from_label("newcomer").address();
+        let mut g = Governance::new(GovLimits::default());
+        let all: Vec<&Keypair> = k.iter().collect();
+        let add = GovAction::AddValidator { address: newcomer };
+        vote_all(&mut g, &all, &add, &vals, 1);
+        g.enact(1, &mut vals, &mut floor);
+        assert!(!vals.contains(&newcomer), "not on the allowlist");
+        assert!(g.events()[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("not on the on-chain validator allowlist"));
+        // the allowlist itself changes only by governance
+        let allow = GovAction::AllowValidator { address: newcomer };
+        vote_all(&mut g, &all, &allow, &vals, 2);
+        g.enact(2, &mut vals, &mut floor);
+        assert_eq!(g.allowlist().collect::<Vec<_>>(), vec![&newcomer]);
+        vote_all(&mut g, &all, &add, &vals, 3);
+        g.enact(3, &mut vals, &mut floor);
+        assert!(vals.contains(&newcomer));
+    }
+
+    #[test]
+    fn genesis_allowlist_is_used() {
+        let k = kps(4);
+        let newcomer = Keypair::insecure_from_label("newcomer").address();
+        let g = Governance::new(GovLimits {
+            validator_allowlist: vec![newcomer],
+            ..GovLimits::default()
+        });
+        let add = GovAction::AddValidator { address: newcomer };
+        assert_eq!(g.check_action(&add, &set(&k), 1), Ok(()));
+    }
+
+    /// Random vote sequences never break the limits: the set never drops
+    /// below the minimum, removals are at least a window apart, and only
+    /// allowlisted addresses join. A fixed-seed generator keeps it
+    /// reproducible without a property-testing dependency.
+    #[test]
+    fn random_votes_never_break_the_limits() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                // xorshift64*
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+        }
+        let pool = kps(9);
+        let window = 3;
+        let (mut total_removed, mut total_added, mut total_refused) = (0, 0, 0);
+        for seed in 1..=2_000u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let start = 4 + rng.below(3);
+            let mut vals = set(&pool[..start]);
+            let allowed = pool[start + 1].address();
+            let limits = GovLimits {
+                min_validators: 4,
+                removal_window_blocks: window,
+                validator_allowlist: vec![allowed],
+            };
+            let mut g = Governance::new(limits);
+            let mut floor = 1;
+            let mut removals = Vec::new();
+            for h in 1..60u64 {
+                let target = pool[rng.below(pool.len())].address();
+                let action = match rng.below(4) {
+                    0 | 1 => GovAction::RemoveValidator { address: target },
+                    2 => GovAction::AddValidator { address: target },
+                    _ => GovAction::AllowValidator { address: target },
+                };
+                for kp in &pool {
+                    if vals.contains(&kp.address()) && rng.below(4) != 0 {
+                        let expires = h + 1 + rng.below(8) as u64;
+                        g.record_unsigned(&action, kp.address(), expires);
+                    }
+                }
+                let before = vals.clone();
+                g.enact(h, &mut vals, &mut floor);
+                assert!(vals.len() >= 4, "seed {seed}: set fell to {}", vals.len());
+                if vals.len() < before.len() {
+                    removals.push(h);
+                    total_removed += 1;
+                }
+                total_added += vals
+                    .members()
+                    .iter()
+                    .filter(|v| !before.contains(v))
+                    .count();
+                for v in vals.members() {
+                    let was_allowed = g.allowlist().any(|a| a == v) || *v == allowed;
+                    assert!(
+                        before.contains(v) || was_allowed,
+                        "seed {seed}: {v} joined without being allowlisted"
+                    );
+                }
+            }
+            for w in removals.windows(2) {
+                assert!(w[1] - w[0] >= window, "seed {seed}: removals at {w:?}");
+            }
+            total_refused += g.events().iter().filter(|e| !e.enacted).count();
+        }
+        // the sequences really exercise the limits
+        assert!(total_removed > 100 && total_added > 100 && total_refused > 100);
     }
 
     #[test]
