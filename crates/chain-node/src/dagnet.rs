@@ -1177,8 +1177,10 @@ mod tests {
                 "FINAL went back after the restart"
             );
         }
+        // stop the nodes first: a tick still running may write to the dir
+        drop(nets);
         for dir in &dirs {
-            std::fs::remove_dir_all(dir).unwrap();
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -1249,8 +1251,9 @@ mod tests {
             digests.iter().all(|d| *d == digests[0]),
             "nodes disagree on the checkpoint digest"
         );
+        drop(nets);
         for dir in &dirs {
-            std::fs::remove_dir_all(dir).unwrap();
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -1278,7 +1281,7 @@ mod tests {
         )
         .unwrap();
         assert!(load_vertices(&path).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[allow(dead_code)]
@@ -1355,7 +1358,7 @@ mod tests {
             assert!(mine_at(&net, r) <= 1, "two own vertices at round {r}");
         }
         drop(net);
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// R5: every own checkpoint vote is on disk, and a restarted validator
@@ -1407,7 +1410,7 @@ mod tests {
         }
         drop(nets);
         for dir in &dirs {
-            std::fs::remove_dir_all(dir).unwrap();
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }

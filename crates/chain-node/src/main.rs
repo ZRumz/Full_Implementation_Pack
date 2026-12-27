@@ -297,8 +297,18 @@ async fn main() -> anyhow::Result<()> {
                         dropped_offline = d.net.dropped_offline(),
                         equivocations = d.net.with_node(|n| n.dag().evidence().len()),
                         checkpoint_conflicts = d.net.with_node(|n| n.checkpoint_conflicts()),
+                        finality_digest_mismatch = d.net.with_node(|n| n.finality_digest_mismatch()),
                         "dag"
                     );
+                    if let Some(m) = d.net.with_node(|n| n.digest_mismatch().cloned()) {
+                        tracing::error!(
+                            height = m.height,
+                            local = %m.local,
+                            certified = %m.certified,
+                            "a quorum certified another checkpoint digest than this node computed; \
+                             ordering is stopped (fail-stop). Check this node's data dir and build."
+                        );
+                    }
                     if d.net.with_node(|n| n.checkpoint_conflicts()) > 0 {
                         tracing::error!(
                             "this node computed a checkpoint digest other than one it signed \
