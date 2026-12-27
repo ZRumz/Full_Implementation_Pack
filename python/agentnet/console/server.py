@@ -78,6 +78,9 @@ class _Handler(BaseHTTPRequestHandler):
     server: ConsoleServer
     server_version = "agentnet-console"
     sys_version = ""
+    # A client that connects and then sends nothing is dropped after this many
+    # seconds; otherwise its thread would wait on the socket indefinitely.
+    timeout = 10.0
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib name
         log.debug("%s %s", self.address_string(), format % args)

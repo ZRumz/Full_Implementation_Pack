@@ -16,18 +16,51 @@ network, and make sure the proxy overwrites the user header on every request.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import logging
+import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from agentnet.rbap import Principal, Role
 
+log = logging.getLogger(__name__)
+
+RolesMap = Mapping[str, frozenset[Role]]
+RolesSource = RolesMap | Callable[[], RolesMap]
+
+
+class RolesFile:
+    """Reads the roles file again whenever it changes on disk, so a removed
+    role stops working without a restart. A file that cannot be read or parsed
+    grants nobody until it is fixed; the reason is logged on each request."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._stamp: tuple[int, int] | None = None
+        self._roles: RolesMap = {}
+        self._lock = threading.Lock()
+
+    def __call__(self) -> RolesMap:
+        with self._lock:
+            try:
+                st = self.path.stat()
+                stamp = (st.st_mtime_ns, st.st_size)
+                if stamp != self._stamp:
+                    self._roles = load_roles(self.path)
+                    self._stamp = stamp
+            except (OSError, ValueError) as e:
+                log.warning("roles file %s unusable, granting nobody: %s", self.path, e)
+                self._roles = {}
+                self._stamp = None
+            return self._roles
+
 
 @dataclass(frozen=True)
 class ProxyIdentity:
     trusted_proxies: frozenset[str] = frozenset()
-    roles: Mapping[str, frozenset[Role]] = field(default_factory=dict)
+    roles: RolesSource = field(default_factory=dict)
     user_header: str = "X-Auth-User"
 
     def __post_init__(self) -> None:
@@ -40,7 +73,8 @@ class ProxyIdentity:
         user = (handler.headers.get(self.user_header) or "").strip()
         if not user:
             return None
-        granted = self.roles.get(user)
+        roles = self.roles() if callable(self.roles) else self.roles
+        granted = roles.get(user)
         if not granted:
             return None
         return Principal(user, frozenset(granted))

@@ -190,3 +190,52 @@ def test_roles_file_rejects_unknown_roles(tmp_path: pathlib.Path) -> None:
     typo.write_text(json.dumps({"ana": ["aproover"]}), encoding="utf-8")
     with pytest.raises(ValueError, match="unknown role"):
         load_roles(typo)
+
+
+def test_roles_file_change_takes_effect_without_restart(tmp_path: pathlib.Path) -> None:
+    from agentnet.console.sso import RolesFile
+
+    roles = tmp_path / "roles.json"
+    roles.write_text(json.dumps({"vic": ["viewer"]}), encoding="utf-8")
+    ident = ProxyIdentity(frozenset({"127.0.0.1"}), RolesFile(roles))
+    gen = _serve(tokens=_book(), resolve_principal=ident)
+    base = next(gen)
+    try:
+        assert _get_as(f"{base}/api/v1/action-tokens", "vic")[0] == 200
+        roles.write_text("{}", encoding="utf-8")  # revoke: the size changes, so it is re-read
+        assert _get_as(f"{base}/api/v1/action-tokens", "vic")[0] == 403
+        roles.write_text("{not json", encoding="utf-8")  # unreadable: grant nobody
+        assert _get_as(f"{base}/api/v1/action-tokens", "vic")[0] == 403
+        roles.write_text(json.dumps({"vic": ["viewer"]}), encoding="utf-8")  # fixed again
+        assert _get_as(f"{base}/api/v1/action-tokens", "vic")[0] == 200
+    finally:
+        gen.close()
+
+
+def test_missing_roles_file_grants_nobody(tmp_path: pathlib.Path) -> None:
+    from agentnet.console.sso import RolesFile
+
+    ident = ProxyIdentity(frozenset({"127.0.0.1"}), RolesFile(tmp_path / "gone.json"))
+    gen = _serve(tokens=_book(), resolve_principal=ident)
+    base = next(gen)
+    try:
+        assert _get_as(f"{base}/api/v1/action-tokens", "vic")[0] == 403
+    finally:
+        gen.close()
+
+
+def test_idle_connection_is_dropped_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    from agentnet.console.server import _Handler
+
+    monkeypatch.setattr(_Handler, "timeout", 0.3)
+    gen = _serve(tokens=_book())
+    base = next(gen)
+    host, port = base.removeprefix("http://").split(":")
+    try:
+        with socket.create_connection((host, int(port)), timeout=5) as s:
+            # Send nothing. The server should close its side after about 0.3 s.
+            assert s.recv(1) == b""
+    finally:
+        gen.close()

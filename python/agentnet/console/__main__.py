@@ -25,7 +25,7 @@ from agentnet.console.server import (
     _no_principal,
     poll_forever,
 )
-from agentnet.console.sso import ProxyIdentity, load_roles
+from agentnet.console.sso import ProxyIdentity, RolesFile, load_roles
 from agentnet.console.state import (
     Approvals,
     Collector,
@@ -46,8 +46,9 @@ def _build_resolver(p: argparse.ArgumentParser, args: argparse.Namespace) -> Pri
     if not proxies or not args.roles_file:
         p.error("--trusted-proxies and --roles-file must be given together")
     try:
-        roles = load_roles(Path(args.roles_file))
-        return ProxyIdentity(proxies, roles, args.user_header)
+        path = Path(args.roles_file)
+        load_roles(path)  # fail at startup on a bad file; later changes are re-read
+        return ProxyIdentity(proxies, RolesFile(path), args.user_header)
     except (OSError, ValueError) as e:
         p.error(f"roles file: {e}")
     raise AssertionError("unreachable")  # p.error exits
