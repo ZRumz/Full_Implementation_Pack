@@ -593,6 +593,30 @@ impl DagNet {
         Ok(DagNet { shared, local_addr })
     }
 
+    /// Stops every task this node started and waits until each one has ended,
+    /// so nothing is written to the data dir after this returns. Dropping a
+    /// [`DagNet`] only asks its tasks to stop: a task that is storing a message
+    /// keeps writing until that store returns, and a node restored from the same
+    /// dir in the meantime reads logs and a snapshot that are still changing.
+    pub async fn shutdown(&self) {
+        loop {
+            // a stopping task can still start one more (the accept loop), so drain until none is left
+            let handles: Vec<JoinHandle<()>> =
+                self.shared.tasks.lock().unwrap().drain(..).collect();
+            if handles.is_empty() {
+                break;
+            }
+            for h in &handles {
+                h.abort();
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+        // dropping the queues ends each session's writer task
+        self.shared.peers.lock().unwrap().clear();
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -1157,6 +1181,9 @@ mod tests {
             .iter()
             .map(|n| n.with_node(|g| g.final_height()))
             .collect();
+        for net in &nets {
+            net.shutdown().await;
+        }
         drop(nets);
 
         let nets = cluster_in(&dirs, &kps, &set).await;
@@ -1225,7 +1252,25 @@ mod tests {
             );
         }
         let final_before = nets[0].with_node(|g| g.final_height());
+        for net in &nets {
+            net.shutdown().await;
+        }
         drop(nets);
+        // once shut down, nothing touches the data dirs, so the restart reads settled files
+        let files = |d: &PathBuf| {
+            [VERTEX_LOG, CERT_LOG, SNAPSHOT_FILE].map(|f| {
+                std::fs::metadata(d.join(f))
+                    .ok()
+                    .map(|m| (m.len(), m.modified().ok()))
+            })
+        };
+        let settled: Vec<_> = dirs.iter().map(files).collect();
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            dirs.iter().map(files).collect::<Vec<_>>(),
+            settled,
+            "a data dir changed after shutdown"
+        );
 
         let nets = cluster_in(&dirs, &kps, &set).await;
         for net in &nets {
