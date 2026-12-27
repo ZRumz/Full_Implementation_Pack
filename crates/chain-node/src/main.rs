@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use chain_core::consensus::ValidatorSet;
-use chain_core::{Address, GenesisConfig, Hash, Keypair};
+use chain_core::{Address, GenesisConfig, GovAction, Hash, Keypair};
+use chain_node::agent::{AgentConfig, Approval};
 use chain_node::dagnet::{DagNet, RoundStore, ROUND_EVERY};
 use chain_node::keys::{self, NamedValidator};
 use chain_node::{Node, NodeConfig};
@@ -44,6 +45,22 @@ enum Command {
         validators_file: Option<String>,
         #[arg(required = true)]
         names: Vec<String>,
+    },
+    /// Sign a human approval for a validator-set change and print it as
+    /// JSON, for an agent to send with its proposal.
+    Approve {
+        /// The approver's secret key file (mode 0600).
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Genesis hash of the chain (shown by get_node_info and the console).
+        #[arg(long)]
+        genesis: String,
+        /// The action as JSON, e.g. '{"kind":"remove_validator","address":"…"}'.
+        #[arg(long)]
+        action: String,
+        /// Last block the approval is good for.
+        #[arg(long)]
+        expires_at: u64,
     },
 }
 
@@ -100,6 +117,23 @@ struct Args {
     /// Address the DAG gossip listens on.
     #[arg(long, default_value = "127.0.0.1:7100")]
     dag_listen: SocketAddr,
+    /// File holding the token agents must send with ProposeAction (at least
+    /// 16 characters, mode 0600). Without it the node refuses all agent
+    /// proposals. Needs --key-file: the node signs the votes itself.
+    #[arg(long)]
+    agent_token_file: Option<PathBuf>,
+    /// Public keys of the humans who approve validator-set changes, in the
+    /// validators-file format. Without it such changes are always refused.
+    #[arg(long)]
+    approvers_file: Option<PathBuf>,
+    /// Approvals a validator-set change needs; default: a majority of the
+    /// approvers.
+    #[arg(long)]
+    approvals_needed: Option<usize>,
+    /// Append one JSON line per agent proposal here; default:
+    /// DATA_DIR/audit.jsonl when --data-dir is set.
+    #[arg(long)]
+    audit_log: Option<PathBuf>,
     /// Another validator's DAG endpoint as NAME=HOST:PORT, where NAME is a
     /// name from --validators-file or a hex address; repeat for each.
     #[arg(long = "dag-peer")]
@@ -125,6 +159,20 @@ async fn main() -> anyhow::Result<()> {
     }) = cli.command
     {
         return keygen(&out, validators_file.as_deref(), &names);
+    }
+    if let Some(Command::Approve {
+        key_file,
+        genesis,
+        action,
+        expires_at,
+    }) = cli.command
+    {
+        let kp = keys::read_key_file(&key_file)?;
+        let genesis = Hash::from_hex(&genesis).context("--genesis must be a hex hash")?;
+        let action: GovAction = serde_json::from_str(&action).context("--action")?;
+        let approval = Approval::new_signed(&kp, &genesis, &action, expires_at);
+        println!("{}", serde_json::to_string(&approval)?);
+        return Ok(());
     }
     let args = cli.run;
 
@@ -176,6 +224,25 @@ async fn main() -> anyhow::Result<()> {
     let mut cfg = NodeConfig::new(args.listen, genesis);
     cfg.peer_hosts = args.peers;
     cfg.validator = key.clone();
+    if let Some(path) = &args.agent_token_file {
+        let approvers: Vec<Address> = match &args.approvers_file {
+            Some(f) => keys::read_validators_file(f)?
+                .into_iter()
+                .map(|v| v.address)
+                .collect(),
+            None => vec![],
+        };
+        let needed = args.approvals_needed.unwrap_or(approvers.len() / 2 + 1);
+        cfg.agent = Some(AgentConfig {
+            token: keys::read_secret_text(path)?,
+            approvers,
+            approvals_needed: needed,
+            audit_file: args
+                .audit_log
+                .clone()
+                .or_else(|| args.data_dir.as_ref().map(|d| d.join("audit.jsonl"))),
+        });
+    }
     cfg.data_dir = args.data_dir;
     let node = Node::start(cfg).await?;
 

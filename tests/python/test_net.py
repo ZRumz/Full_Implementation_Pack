@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import socket
@@ -114,12 +115,16 @@ NODE_BIN = pathlib.Path(__file__).resolve().parents[2] / "target" / "debug" / "a
 
 @pytest.mark.skipif(not NODE_BIN.exists(), reason="build with: cargo build -p chain-node")
 def test_live_nodes_enact_a_vote_from_python_agents(tmp_path):
+    """Agents hold no key: each node signs its own vote for their proposal."""
     from nodekeys import make_keys
 
-    from agentnet._chain import Keypair
-    from agentnet.net import NodeVotingAdapter
+    from agentnet.net import NodeProposalAdapter
 
-    make_keys(tmp_path, ["v0", "v1"])
+    addrs = make_keys(tmp_path, ["v0", "v1"])
+    token = "a-test-agent-token-0123"
+    token_file = tmp_path / "agent.token"
+    token_file.write_text(token)
+    token_file.chmod(0o600)
 
     ports = []
     for _ in range(2):
@@ -127,6 +132,10 @@ def test_live_nodes_enact_a_vote_from_python_agents(tmp_path):
             s.bind(("127.0.0.1", 0))
             ports.append(s.getsockname()[1])
     common = [
+        "--agent-token-file",
+        str(token_file),
+        "--min-validators",
+        "1",
         "--validators-file",
         str(tmp_path / "validators.txt"),
         "--slot-ms",
@@ -186,13 +195,24 @@ def test_live_nodes_enact_a_vote_from_python_agents(tmp_path):
             def observe(self, metrics, now_ms):
                 return [SetFeeFloor(2)]
 
-        for i, client in enumerate(clients):
-            seed = bytes.fromhex((tmp_path / f"v{i}.key").read_text().strip())
-            voter = Keypair.from_seed(seed)
-            Coordinator(NodeVotingAdapter(client, voter), [RaiseFee()], Policy()).step(0)
+        for client in clients:
+            entries = Coordinator(NodeProposalAdapter(client, token), [RaiseFee()], Policy()).step(
+                0
+            )
+            assert all(e.applied for e in entries)
         wait(lambda: all(c.metrics().fee_floor == 2 for c in clients), "enactment")
+        last = clients[0].metrics().governance_events[-1]
         heights = {c.metrics().governance_events[-1].height for c in clients}
         assert len(heights) == 1, "enacted at the same height on both nodes"
+        assert set(last.voters) == {addrs["v0"], addrs["v1"]}, "the nodes' own keys voted"
+
+        # a wrong token is refused
+        with pytest.raises(SubmissionRejected, match="unauthorized"):
+            clients[0].propose("not-the-token-at-all", '{"kind":"set_fee_floor","floor":3}', 99)
+        # removing a validator needs a human approval; the node refuses it
+        action = json.dumps({"kind": "remove_validator", "address": addrs["v1"]})
+        with pytest.raises(SubmissionRejected, match="human approval"):
+            clients[0].propose(token, action, clients[0].metrics().height + 20)
     finally:
         for p in procs:
             p.terminate()

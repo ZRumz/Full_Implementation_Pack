@@ -57,6 +57,10 @@ jobs:
         run: cargo build -p chain-node
       - run: pytest -q
       - run: python -m agentnet.sim --ticks 30
+      - name: A production build holds no keys
+        run: |
+          pip install -e .
+          python -c "import agentnet._chain as c; assert not c.SIMULATION_BUILD; assert not hasattr(c, 'Keypair'); assert not hasattr(c.Chain, 'produce_block')"
 
   docker:
     runs-on: ubuntu-latest

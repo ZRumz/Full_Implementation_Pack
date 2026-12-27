@@ -154,3 +154,30 @@ fn a_validator_with_good_files_starts() {
     child.kill().unwrap();
     let _ = child.wait();
 }
+
+#[test]
+fn approve_prints_a_signed_approval() {
+    let dir = temp_dir("approve");
+    let printed = keygen(&dir, &["alice"]);
+    let addr = printed.split_whitespace().nth(1).unwrap().to_string();
+    let out = Command::new(BIN)
+        .args(["approve", "--key-file"])
+        .arg(dir.join("alice.key"))
+        .args([
+            "--genesis",
+            &"00".repeat(32),
+            "--expires-at",
+            "40",
+            "--action",
+        ])
+        .arg(format!(
+            r#"{{"kind":"remove_validator","address":"{addr}"}}"#
+        ))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["approver"], addr);
+    assert_eq!(json["expires_at"], 40);
+    assert_eq!(json["signature"].as_str().unwrap().len(), 128);
+}

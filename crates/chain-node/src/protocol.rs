@@ -1,4 +1,6 @@
-use chain_core::{Address, Block, ChainMetrics, GovVote, Hash, Transaction};
+use chain_core::{Address, Block, ChainMetrics, GovAction, GovVote, Hash, Transaction};
+
+use crate::agent::Approval;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -53,6 +55,18 @@ pub enum Message {
     },
     SubmitVote {
         vote: GovVote,
+    },
+    /// An agent's unsigned proposal, allowed before `Hello`. The node checks
+    /// `token`, the on-chain governance limits and, for a validator-set
+    /// change, the human `approvals`; then it signs its own vote, live
+    /// through block `expires_at`. Answered with `Submitted` (the vote id)
+    /// or `Rejected`.
+    ProposeAction {
+        token: String,
+        action: GovAction,
+        expires_at: u64,
+        #[serde(default)]
+        approvals: Vec<Approval>,
     },
     Submitted {
         id: Hash,

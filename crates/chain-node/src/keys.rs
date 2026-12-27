@@ -27,6 +27,15 @@ pub fn read_key_file(path: &Path) -> anyhow::Result<Keypair> {
     Ok(Keypair::from_seed(seed))
 }
 
+/// Read a small secret text file (such as the agent token), refusing one
+/// whose permissions are too loose. Surrounding whitespace is dropped.
+pub fn read_secret_text(path: &Path) -> anyhow::Result<String> {
+    check_permissions(path)?;
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("cannot read secret file {}", path.display()))?;
+    Ok(text.trim().to_string())
+}
+
 fn parse_seed(bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
     if bytes.len() == 32 {
         let mut seed = [0u8; 32];

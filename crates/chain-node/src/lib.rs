@@ -8,12 +8,15 @@
 //!
 //! Read-only requests (`GetMetrics`, `GetNodeInfo` and `GetBlocks`) are
 //! answered before `Hello` too, so monitoring tools such as the operator
-//! console can read a node without joining the network as a peer.
+//! console can read a node without joining the network as a peer. Agents
+//! send `ProposeAction` the same way: they hold no key, and the node signs
+//! (see [`agent`]).
 //!
 //! The node trusts no peer: every block goes through
 //! [`chain_core::Chain::import_block`], the same checks a locally produced
 //! block passes.
 
+pub mod agent;
 pub mod dagnet;
 pub mod keys;
 pub mod node;

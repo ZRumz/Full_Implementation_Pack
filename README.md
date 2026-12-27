@@ -10,8 +10,13 @@ the node's wire protocol.
 │  Agents (Liveness, Fee, Model) ──propose──▶ Policy ──approve──▶ Coordinator │
 │                                             (hard limits)    │ audit log    │
 │                                                              ▼              │
-│                                     VotingAdapter / NodeVotingAdapter       │
-│                                     (signs this validator's vote)           │
+│                                   NodeProposalAdapter (holds no key)        │
+│                                   sends the unsigned action + agent token   │
+└──────────────────────────────────────────────┬──────────────────────────────┘
+                                               ▼ propose_action
+┌──────────────── Rust: chain-node (the validator's own node) ────────────────┐
+│  token check · on-chain limits · human approvals for validator changes     │
+│  audit log · signs the vote with the key only the node holds               │
 └──────────────────────────────────────────────┬──────────────────────────────┘
                                                ▼ vote
 ┌─────────────────────────────── Rust: chain-core ────────────────────────────┐
@@ -53,9 +58,12 @@ The full architecture document is in [English](docs/ARCHITECTURE.en.md) and [Vie
    bounds and maximum step size, a minimum validator count, a removal rate
    limit, and an allowlist for new validators. Unknown action kinds are
    rejected.
-3. **The coordinator votes.** An approved action becomes this validator's
-   signed governance vote. The coordinator records every proposal,
-   decision and vote in an audit log.
+3. **The node signs.** The coordinator sends an approved action to its
+   validator's node as an unsigned proposal. The node checks the agent
+   token and the on-chain limits; adding or removing a validator also needs
+   a human approver's signature. Only then does the node sign the vote with
+   its own key, which Python never sees. Both the coordinator and the node
+   keep an audit log.
 4. **The chain decides.** Votes travel inside blocks. Once a strict
    majority of the current validators has a live vote for the same action,
    it is enacted while that block is applied, so every node makes the same
@@ -63,7 +71,10 @@ The full architecture document is in [English](docs/ARCHITECTURE.en.md) and [Vie
 
 So a change needs agreement from a majority of validator operators, each
 running their own agents and policy. A wrong or manipulated agent can at
-most cast one vote, and only for something its own policy allows.
+most get one vote cast, only for something its node's checks allow, and
+never for a change to the validator set without a human approval. The
+chain itself refuses removals below the minimum set, more than one removal
+per window, and additions outside the on-chain allowlist.
 
 ## Consensus in brief
 
@@ -136,24 +147,34 @@ Leave out `--key-file` to run a node that follows the chain without
 producing blocks. A node refuses a key file that group or others can read,
 and a key that is not in the validators file.
 
-Run one validator's agents against its node. Approved actions become that
-validator's signed votes:
+Run one validator's agents against its node. Start the node with
+`--agent-token-file keys/agent.token` (a secret of at least 16 characters,
+mode `0600`); approved actions become proposals that the node checks and
+signs:
 
 ```python
 import time
 
 from agentnet import Coordinator, Policy
-from agentnet._chain import Keypair
 from agentnet.agents import FeeAgent, LivenessAgent
-from agentnet.net import NodeClient, NodeVotingAdapter
+from agentnet.net import NodeClient, NodeProposalAdapter
 
 client = NodeClient("127.0.0.1", 7000)
-voter = Keypair.from_seed(bytes.fromhex(open("keys/v0.key").read()))  # this node's validator key
-coordinator = Coordinator(NodeVotingAdapter(client, voter), [LivenessAgent(), FeeAgent()], Policy())
+token = open("keys/agent.token").read().strip()  # the agent token, not a key
+coordinator = Coordinator(
+    NodeProposalAdapter(client, token), [LivenessAgent(), FeeAgent()], Policy()
+)
 for entry in coordinator.step(now_ms=int(time.time() * 1000)):
     print(entry)
 print(client.metrics().pending_proposals)
 ```
+
+Adding or removing a validator needs human approval: start the nodes with
+`--approvers-file` (approvers' public keys, made with `keygen`), and have an
+approver sign the action with `agentnet-node approve --key-file ... --genesis
+... --action '{"kind":"remove_validator","address":"..."}' --expires-at ...`.
+The agent sends that approval with its proposal
+(`NodeClient.propose(..., approvals=[...])`).
 
 A node that is not a validator can use `ObserverAdapter` instead: the agents
 and policy run, and approved actions are only logged.
@@ -166,9 +187,9 @@ and policy run, and approved actions are only logged.
   protocol version or genesis hash is dropped. The genesis hash commits to
   the whole genesis configuration.
 - **Clients:** before `hello`, a connection may send the read-only requests
-  `get_metrics`, `get_node_info` and `get_blocks`, and the submissions
-  `submit_tx` and `submit_vote` (answered with `submitted` or `rejected`).
-  Anything else closes it.
+  `get_metrics`, `get_node_info` and `get_blocks`, the submissions
+  `submit_tx` and `submit_vote`, and the agent request `propose_action`
+  (answered with `submitted` or `rejected`). Anything else closes it.
 - **Gossip:** transactions, votes and blocks are forwarded to every other
   peer once, using a bounded cache of recently seen ids. Side-chain blocks
   are forwarded too, so every node can apply fork choice.
