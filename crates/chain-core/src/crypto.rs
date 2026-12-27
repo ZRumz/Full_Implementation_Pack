@@ -88,6 +88,7 @@ hex_serde!(Hash);
 hex_serde!(Address);
 
 /// An ed25519 signing key. Seeds are 32 bytes; keep them out of logs.
+#[derive(Clone)]
 pub struct Keypair {
     signing: SigningKey,
 }
