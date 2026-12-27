@@ -44,6 +44,11 @@ class ChainMetrics:
     pending_proposals: tuple[PendingProposal, ...] = ()
     governance_events: tuple[GovEvent, ...] = ()
     total_supply: int = 0
+    #: On-chain governance limits; every node enforces them when enacting.
+    min_validators: int = 4
+    removal_window_blocks: int = 0
+    last_removal_height: int | None = None
+    validator_allowlist: tuple[str, ...] = ()
 
     @property
     def mempool_utilization(self) -> float:
@@ -82,6 +87,12 @@ class ChainMetrics:
                 for e in d.get("governance_events", [])
             ),
             total_supply=int(d["total_supply"]),
+            min_validators=int(d.get("min_validators", 4)),
+            removal_window_blocks=int(d.get("removal_window_blocks", 0)),
+            last_removal_height=(
+                None if d.get("last_removal_height") is None else int(d["last_removal_height"])
+            ),
+            validator_allowlist=tuple(str(a) for a in d.get("validator_allowlist", ())),
         )
 
     @classmethod

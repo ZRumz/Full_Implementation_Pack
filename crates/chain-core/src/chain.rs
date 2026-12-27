@@ -8,7 +8,8 @@ use crate::consensus::ValidatorSet;
 use crate::crypto::{Address, Hash, Keypair};
 use crate::error::{ChainError, Result};
 use crate::governance::{
-    check_vote, votes_needed, GovAction, GovEvent, GovVote, Governance, MAX_BLOCK_VOTES,
+    check_vote, votes_needed, GovAction, GovEvent, GovLimits, GovVote, Governance, Refusal,
+    MAX_BLOCK_VOTES,
 };
 use crate::mempool::Mempool;
 use crate::state::Ledger;
@@ -25,6 +26,9 @@ pub struct GenesisConfig {
     pub max_block_txs: usize,
     pub mempool_size: usize,
     pub fee_floor: u64,
+    /// Limits every node enforces when enacting governance.
+    #[serde(default)]
+    pub governance: GovLimits,
 }
 
 impl GenesisConfig {
@@ -37,6 +41,7 @@ impl GenesisConfig {
             max_block_txs: 500,
             mempool_size: 10_000,
             fee_floor: 1,
+            governance: GovLimits::default(),
         }
     }
 
@@ -92,6 +97,11 @@ pub struct ChainMetrics {
     pub missed_in_a_row: BTreeMap<Address, u64>,
     pub pending_proposals: Vec<PendingProposal>,
     pub governance_events: Vec<GovEvent>,
+    /// The on-chain governance limits, so agents can apply the same ones.
+    pub min_validators: usize,
+    pub removal_window_blocks: u64,
+    pub last_removal_height: Option<u64>,
+    pub validator_allowlist: Vec<Address>,
     /// Sent as a decimal string: JSON numbers above 2^53 lose precision in
     /// many decoders, and serde's tagged enums cannot carry `u128`.
     #[serde(with = "u128_string")]
@@ -180,7 +190,7 @@ impl Chain {
             ledger: Ledger::with_allocations(cfg.allocations),
             validators,
             fee_floor: cfg.fee_floor,
-            governance: Governance::default(),
+            governance: Governance::new(cfg.governance.clone()),
             missed_in_a_row: BTreeMap::new(),
             blocks_by_proposer: BTreeMap::new(),
         };
@@ -472,6 +482,15 @@ impl Chain {
         }
     }
 
+    /// Whether `action` could be enacted in the next block under the
+    /// on-chain governance limits, as the tip's state stands. A node checks
+    /// this before it signs a vote for an agent's proposal.
+    pub fn check_proposal(&self, action: &GovAction) -> std::result::Result<(), Refusal> {
+        let s = &self.tip_entry().state;
+        s.governance
+            .check_action(action, &s.validators, self.height() + 1)
+    }
+
     pub fn metrics(&self) -> ChainMetrics {
         let tip = self.tip();
         let s = self.state();
@@ -506,6 +525,10 @@ impl Chain {
                 })
                 .collect(),
             governance_events: s.governance.events().to_vec(),
+            min_validators: s.governance.limits().min_validators,
+            removal_window_blocks: s.governance.limits().removal_window_blocks,
+            last_removal_height: s.governance.last_removal(),
+            validator_allowlist: s.governance.allowlist().copied().collect(),
             total_supply: s.ledger.total_supply(),
         }
     }
@@ -552,15 +575,21 @@ mod tests {
     }
 
     fn net_with(n: usize) -> Net {
+        net_with_min(n, GovLimits::default().min_validators)
+    }
+
+    /// A chain whose governance may shrink the set down to `min` validators.
+    fn net_with_min(n: usize, min: usize) -> Net {
         let vals: Vec<Keypair> = (0..n)
             .map(|i| Keypair::insecure_from_label(&format!("v{i}")))
             .collect();
         let alice = Keypair::insecure_from_label("alice");
         let bob = Keypair::insecure_from_label("bob").address();
-        let cfg = GenesisConfig::new(
+        let mut cfg = GenesisConfig::new(
             vals.iter().map(|k| k.address()).collect(),
             vec![(alice.address(), 1_000)],
         );
+        cfg.governance.min_validators = min;
         Net {
             chain: Chain::new(cfg).unwrap(),
             vals,
@@ -867,9 +896,9 @@ mod tests {
         // Node a pools v3's own vote. Block 1, built elsewhere without that
         // vote, removes v3; a then builds on it. A longer branch that never
         // removed v3 wins, and v3's vote must still be in a's pool.
-        let mut a = net_with(4);
-        let mut other = net_with(4);
-        let mut longer = net_with(4);
+        let mut a = net_with_min(4, 3);
+        let mut other = net_with_min(4, 3);
+        let mut longer = net_with_min(4, 3);
         let v3 = a.vals[3].address();
         let own = GovVote::new_signed(&a.vals[3], GovAction::SetFeeFloor { floor: 9 }, 60);
         let own_id = own.id();

@@ -74,7 +74,8 @@ struct PyChain(core::Chain);
 #[pymethods]
 impl PyChain {
     #[new]
-    #[pyo3(signature = (validators, allocations, *, timestamp_ms=0, slot_ms=1_000, max_block_txs=500, mempool_size=10_000, fee_floor=1))]
+    #[pyo3(signature = (validators, allocations, *, timestamp_ms=0, slot_ms=1_000, max_block_txs=500, mempool_size=10_000, fee_floor=1, min_validators=core::governance::DEFAULT_MIN_VALIDATORS, removal_window_blocks=core::governance::DEFAULT_REMOVAL_WINDOW_BLOCKS, validator_allowlist=Vec::new()))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         validators: Vec<String>,
         allocations: HashMap<String, u64>,
@@ -83,6 +84,9 @@ impl PyChain {
         max_block_txs: usize,
         mempool_size: usize,
         fee_floor: u64,
+        min_validators: usize,
+        removal_window_blocks: u64,
+        validator_allowlist: Vec<String>,
     ) -> PyResult<Self> {
         let validators = validators
             .iter()
@@ -100,6 +104,14 @@ impl PyChain {
             max_block_txs,
             mempool_size,
             fee_floor,
+            governance: core::governance::GovLimits {
+                min_validators,
+                removal_window_blocks,
+                validator_allowlist: validator_allowlist
+                    .iter()
+                    .map(|v| addr(v))
+                    .collect::<PyResult<Vec<_>>>()?,
+            },
         };
         core::Chain::new(cfg).map(PyChain).map_err(err)
     }

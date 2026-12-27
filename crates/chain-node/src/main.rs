@@ -73,6 +73,18 @@ struct Args {
     slot_ms: u64,
     #[arg(long, default_value_t = 1)]
     fee_floor: u64,
+    /// Governance never shrinks the validator set below this. Part of the
+    /// genesis. The default, 4, is the smallest set that survives one
+    /// faulty validator (n >= 3f + 1).
+    #[arg(long, default_value_t = chain_core::governance::DEFAULT_MIN_VALIDATORS)]
+    min_validators: usize,
+    /// Blocks between two validator removals. Part of the genesis.
+    #[arg(long, default_value_t = chain_core::governance::DEFAULT_REMOVAL_WINDOW_BLOCKS)]
+    removal_window_blocks: u64,
+    /// Hex address that governance may add as a validator; repeat for
+    /// several. Part of the genesis; later changes go through governance.
+    #[arg(long = "allow-validator")]
+    allow_validators: Vec<String>,
     /// Keep blocks in this directory so a restart resumes from them. The DAG
     /// round counter is kept here too.
     #[arg(long)]
@@ -152,6 +164,13 @@ async fn main() -> anyhow::Result<()> {
     let mut genesis = GenesisConfig::new(validators.clone(), allocations);
     genesis.fee_floor = args.fee_floor;
     genesis.slot_ms = args.slot_ms;
+    genesis.governance.min_validators = args.min_validators;
+    genesis.governance.removal_window_blocks = args.removal_window_blocks;
+    genesis.governance.validator_allowlist = args
+        .allow_validators
+        .iter()
+        .map(|a| Address::from_hex(a).with_context(|| format!("--allow-validator {a}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     let data_dir = args.data_dir.clone();
     let mut cfg = NodeConfig::new(args.listen, genesis);

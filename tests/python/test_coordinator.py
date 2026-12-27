@@ -41,7 +41,8 @@ class Broken:
 
 
 def test_only_approved_actions_are_applied(metrics):
-    chain = FakeChain(metrics)
+    # the chain's own minimum is 3 here, so the second removal meets the rate limit
+    chain = FakeChain(dataclasses.replace(metrics, min_validators=3))
     agents = [
         Broken(),
         Scripted("a", [SetFeeFloor(8), SetFeeFloor(1000)]),

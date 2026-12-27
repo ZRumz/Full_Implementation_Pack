@@ -165,8 +165,8 @@ def test_stopped_validator_opens_incidents_and_policy_blocks_removal() -> None:
     assert "node-2" in detectors["missed-slots"]["title"]
     (prop,) = s["proposals"]
     assert prop["kind"] == "remove_validator" and prop["target"] == VALS[2]
-    # three validators is the policy minimum, so removal is refused
-    assert prop["state"] == "blocked" and "below 3" in prop["policy_reason"]
+    # four validators is the minimum (policy and chain), so removal is refused
+    assert prop["state"] == "blocked" and "below 4" in prop["policy_reason"]
     assert detectors["missed-slots"]["proposal"] == prop["id"]
     vals = {v["label"]: v for v in s["validators"]}
     assert vals["node-2"]["status"] == "offline" and vals["node-2"]["missed"] == 4
