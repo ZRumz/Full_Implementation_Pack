@@ -181,3 +181,26 @@ fn approve_prints_a_signed_approval() {
     assert_eq!(json["expires_at"], 40);
     assert_eq!(json["signature"].as_str().unwrap().len(), 128);
 }
+
+#[test]
+fn dag_without_a_data_dir_does_not_start() {
+    let dir = temp_dir("dag-no-dir");
+    keygen(&dir, &["v0"]);
+    let vals = dir.join("validators.txt");
+    let key = dir.join("v0.key");
+    let o = run(&[
+        "--validators-file",
+        vals.to_str().unwrap(),
+        "--key-file",
+        key.to_str().unwrap(),
+        "--dag",
+        "--dag-listen",
+        "127.0.0.1:0",
+    ]);
+    assert!(!o.status.success(), "a node ran --dag without --data-dir");
+    assert!(
+        stderr(&o).contains("--dag needs --data-dir"),
+        "{}",
+        stderr(&o)
+    );
+}

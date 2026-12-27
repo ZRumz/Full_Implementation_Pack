@@ -248,6 +248,26 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    sync_dir(path)
+}
+
+/// Syncs the directory that holds `path`, so a rename into it survives a
+/// power cut and not only a process crash. A no-op where directories cannot
+/// be opened (Windows).
+pub(crate) fn sync_dir(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .with_context(|| format!("syncing directory {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -431,8 +451,9 @@ async fn dial_forever(shared: Arc<Shared>, validator: Address, addr: SocketAddr)
 }
 
 /// The next DAG round this validator may sign, kept in a file so a restart
-/// never signs a round it already signed. Written with fsync and a rename,
-/// so a crash leaves either the old value or the new one.
+/// never signs a round it already signed. Written with fsync, a rename and
+/// an fsync of the directory, so a crash or a power cut leaves either the old
+/// value or the new one, and a value `save` returned for is never lost.
 pub struct RoundStore {
     path: PathBuf,
 }
@@ -467,7 +488,7 @@ impl RoundStore {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        sync_dir(&self.path)
     }
 }
 
@@ -1217,5 +1238,77 @@ mod tests {
     #[allow(dead_code)]
     fn _uses(v: Vertex) -> Vertex {
         v
+    }
+
+    /// R4: a validator that stops right after storing round `r + 1`, before
+    /// or after signing round `r`, never signs a second vertex at round `r`
+    /// once it is started again from the same directory.
+    #[tokio::test]
+    async fn a_restart_after_saving_the_round_never_signs_that_round_again() {
+        let kp = Keypair::insecure_from_label("restart-v0");
+        let set = ValidatorSet::new(vec![kp.address()]).unwrap();
+        let dir = scratch_dir("r4-restart");
+        let start = || async {
+            let net = DagNet::bind(kp.clone(), set.clone(), "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            net.restore_from(&dir).unwrap();
+            net.resume_at(RoundStore::open(&dir).load().unwrap());
+            net
+        };
+        let mine_at = |net: &DagNet, round: u64| {
+            net.with_node(|n| {
+                n.dag()
+                    .round_ids(round)
+                    .iter()
+                    .filter(|id| n.dag().get(id).is_some_and(|v| v.author == kp.address()))
+                    .count()
+            })
+        };
+        let store = RoundStore::open(&dir);
+
+        // rounds 0..3 go normally, then the process stops
+        let net = start().await;
+        for _ in 0..3 {
+            net.step(Hash::digest(b"a"), |next| store.save(next))
+                .unwrap();
+        }
+        assert_eq!(net.next_round(), 3);
+        drop(net);
+
+        // restart: round 2 comes back from the log, the counter from its file
+        let net = start().await;
+        assert_eq!(net.next_round(), 3, "resumes at the stored round");
+        assert_eq!(mine_at(&net, 2), 1, "round 2 restored");
+        net.step(Hash::digest(b"b"), |next| store.save(next))
+            .unwrap();
+        assert_eq!(mine_at(&net, 3), 1);
+
+        // crash: round 5 is stored, then the process dies before signing 4
+        let err = net.step(Hash::digest(b"a"), |next| {
+            store.save(next)?;
+            anyhow::bail!("killed after saving round {next}")
+        });
+        assert!(err.is_err());
+        assert_eq!(mine_at(&net, 4), 0, "nothing signed at round 4");
+        drop(net);
+
+        // restart: the node is past round 4 and never signs it, whatever the payload
+        let net = start().await;
+        assert_eq!(net.next_round(), 5, "resumes past the stored round");
+        let stepped = net
+            .step(Hash::digest(b"other"), |next| store.save(next))
+            .unwrap();
+        assert_eq!(stepped, None, "round 5 waits for a round-4 quorum");
+        assert_eq!(
+            mine_at(&net, 4),
+            0,
+            "round 4 is never signed after the restart"
+        );
+        for r in 0..=5 {
+            assert!(mine_at(&net, r) <= 1, "two own vertices at round {r}");
+        }
+        drop(net);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

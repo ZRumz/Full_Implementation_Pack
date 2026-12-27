@@ -134,6 +134,11 @@ struct Args {
     /// DATA_DIR/audit.jsonl when --data-dir is set.
     #[arg(long)]
     audit_log: Option<PathBuf>,
+    /// Allow --dag without --data-dir: the DAG and its round counter are then
+    /// lost on restart, and a restarted validator may sign a round twice.
+    /// For tests only.
+    #[arg(long)]
+    ephemeral_dag: bool,
     /// Another validator's DAG endpoint as NAME=HOST:PORT, where NAME is a
     /// name from --validators-file or a hex address; repeat for each.
     #[arg(long = "dag-peer")]
@@ -175,6 +180,12 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let args = cli.run;
+    if args.dag && args.data_dir.is_none() && !args.ephemeral_dag {
+        bail!(
+            "--dag needs --data-dir: without it a restarted validator could sign a DAG round \
+             it already signed (use --ephemeral-dag only for tests)"
+        );
+    }
 
     let named = keys::read_validators_file(
         args.validators_file
@@ -303,8 +314,9 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Starts DAG gossip, dials the other validators and resumes the round
-/// counter from `data_dir`. Without `data_dir` the counter starts at 0 on
-/// every start, and a restarted validator may sign a round it signed before.
+/// counter from `data_dir`. Without `data_dir` (only with --ephemeral-dag)
+/// the counter starts at 0 on every start, and a restarted validator may
+/// sign a round it signed before.
 async fn start_dag(
     listen: SocketAddr,
     peers: &[String],
@@ -324,7 +336,7 @@ async fn start_dag(
             Some(store)
         }
         None => {
-            tracing::warn!("--dag without --data-dir: the DAG and the round counter are not kept across restarts");
+            tracing::warn!("--ephemeral-dag: the DAG and the round counter are not kept across restarts; tests only");
             None
         }
     };
