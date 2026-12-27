@@ -114,6 +114,13 @@ class RiskEngine:
         """Apply the outcome of :meth:`review`. Only ALLOW spends budget; JAIL
         sets the jailed flag. Unjailing needs an approval and a cooldown that
         this module does not model yet, so ``jailed`` stays set."""
+        if amount < 0:
+            raise ValueError("amount must be non-negative")
+        if (
+            decision is RiskDecision.ALLOW
+            and self.review(amount, epoch, human_approved) is not RiskDecision.ALLOW
+        ):
+            raise ValueError("ALLOW does not match review for this amount and epoch")
         self._prune(epoch)
         if decision is RiskDecision.JAIL:
             self.jailed = True

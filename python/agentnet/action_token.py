@@ -16,10 +16,12 @@ Time is the epoch index supplied by the caller, never a local clock
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -142,14 +144,14 @@ class ActionTokenBook:
 
     # ----- queries -------------------------------------------------------
 
-    def get(self, token_id: str, epoch: int) -> ActionToken:
+    def get(self, token_id: str) -> ActionToken:
         token = self._tokens.get(token_id)
         if token is None:
             raise ActionTokenError(f"unknown token {token_id}")
         return token
 
     def status(self, token_id: str, epoch: int) -> TokenStatus:
-        token = self.get(token_id, epoch)
+        token = self.get(token_id)
         if token.status in (TokenStatus.PENDING, TokenStatus.AUTHORIZED) and (
             epoch > token.intent.expires_epoch
         ):
@@ -175,9 +177,9 @@ class ActionTokenBook:
             raise ActionTokenError("nonce already used by this agent")
         token_id = intent.digest().hex()
         token = ActionToken(token_id=token_id, intent=intent, requester_id=requester.id)
-        self._tokens[token_id] = token
-        self._log("proposed", requester.id, token, "", epoch)
-        self._save()
+        with self._transaction():
+            self._tokens[token_id] = token
+            self._log("proposed", requester.id, token, "", epoch)
         return token
 
     def approve(
@@ -198,11 +200,11 @@ class ActionTokenBook:
             raise ActionTokenError("a reason is required")
         if not self.verifier(approver.id, token.intent.digest(), signature):
             raise ActionTokenError("signature does not verify for this intent")
-        token.approvals.append(Approval(approver.id, signature, reason, epoch))
-        self._log("approved", approver.id, token, reason, epoch)
-        if len(token.approvals) >= self.required_approvals:
-            token.status = TokenStatus.AUTHORIZED
-        self._save()
+        with self._transaction():
+            token.approvals.append(Approval(approver.id, signature, reason, epoch))
+            self._log("approved", approver.id, token, reason, epoch)
+            if len(token.approvals) >= self.required_approvals:
+                token.status = TokenStatus.AUTHORIZED
         return token
 
     def reject(self, token_id: str, approver: Principal, reason: str, epoch: int) -> ActionToken:
@@ -210,38 +212,52 @@ class ActionTokenBook:
         token = self._open_token(token_id, epoch)
         if not reason.strip():
             raise ActionTokenError("a reason is required")
-        token.status = TokenStatus.REJECTED
-        token.decided_reason = reason
-        self._log("rejected", approver.id, token, reason, epoch)
-        self._save()
+        with self._transaction():
+            token.status = TokenStatus.REJECTED
+            token.decided_reason = reason
+            self._log("rejected", approver.id, token, reason, epoch)
         return token
 
     def revoke(self, token_id: str, actor: Principal, reason: str, epoch: int) -> ActionToken:
         require(actor, Permission.REVOKE)
-        token = self.get(token_id, epoch)
+        token = self.get(token_id)
         if token.status not in (TokenStatus.PENDING, TokenStatus.AUTHORIZED):
             raise ActionTokenError(f"cannot revoke a token that is {token.status.value}")
         if not reason.strip():
             raise ActionTokenError("a reason is required")
-        token.status = TokenStatus.REVOKED
-        token.decided_reason = reason
-        self._log("revoked", actor.id, token, reason, epoch)
-        self._save()
+        with self._transaction():
+            token.status = TokenStatus.REVOKED
+            token.decided_reason = reason
+            self._log("revoked", actor.id, token, reason, epoch)
         return token
 
     # ----- internals -----------------------------------------------------
 
     def _open_token(self, token_id: str, epoch: int) -> ActionToken:
-        token = self.get(token_id, epoch)
+        token = self.get(token_id)
         if token.status is not TokenStatus.PENDING:
             raise ActionTokenError(f"token is {token.status.value}, not pending")
         if epoch > token.intent.expires_epoch:
             raise ActionTokenError("token expired")
         return token
 
-    def _log(
-        self, kind: str, actor: str, token: ActionToken, reason: str, epoch: int
-    ) -> None:
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Apply a change in RAM only if it also reaches the disk. The body
+        changes the state; then the book is written. If the write fails, the
+        earlier state is put back, so RAM never shows an approval the file
+        does not have."""
+        before_tokens = copy.deepcopy(self._tokens)
+        before_audit = list(self._audit)
+        try:
+            yield
+            self._save()
+        except BaseException:
+            self._tokens = before_tokens
+            self._audit = before_audit
+            raise
+
+    def _log(self, kind: str, actor: str, token: ActionToken, reason: str, epoch: int) -> None:
         self._audit.append(
             AuditEntry(kind, actor, token.token_id, reason, token.intent.policy_version, epoch)
         )
@@ -263,10 +279,37 @@ class ActionTokenBook:
 
     def _load(self, path: Path) -> None:
         data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        tokens: dict[str, ActionToken] = {}
         for raw in data["tokens"]:
             token = _token_from_dict(raw)
-            self._tokens[token.token_id] = token
+            self._check_loaded(token)
+            if token.token_id in tokens:
+                raise ActionTokenError(f"duplicate token {token.token_id} in file")
+            tokens[token.token_id] = token
+        self._tokens = tokens
         self._audit = [AuditEntry(**e) for e in data["audit"]]
+
+    def _check_loaded(self, token: ActionToken) -> None:
+        """Do not trust the file: recompute what it claims. The id must be the
+        intent digest, every approval must verify, and the status must follow
+        from the approvals. A hand-edited file that says AUTHORIZED without the
+        signatures is refused."""
+        digest = token.intent.digest()
+        if token.token_id != digest.hex():
+            raise ActionTokenError(f"token {token.token_id} does not match its intent")
+        signers = [a.approver_id for a in token.approvals]
+        if len(set(signers)) != len(signers):
+            raise ActionTokenError(f"token {token.token_id} has a repeated approver")
+        for a in token.approvals:
+            if not self.verifier(a.approver_id, digest, a.signature):
+                raise ActionTokenError(
+                    f"token {token.token_id} has an approval that does not verify"
+                )
+        enough = len(signers) >= self.required_approvals
+        if token.status is TokenStatus.AUTHORIZED and not enough:
+            raise ActionTokenError(f"token {token.token_id} is authorized without enough approvals")
+        if token.status is TokenStatus.PENDING and enough:
+            raise ActionTokenError(f"token {token.token_id} has enough approvals but is pending")
 
 
 def token_to_dict(t: ActionToken) -> dict[str, Any]:

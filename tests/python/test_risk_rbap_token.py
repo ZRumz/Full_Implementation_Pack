@@ -233,7 +233,7 @@ def test_state_survives_restart(tmp_path: Path):
     book.approve(tok.token_id, APP1, SIG_OK, "r", 2)
 
     reloaded = ActionTokenBook(verifier=_verifier, path=path)
-    assert reloaded.get(tok.token_id, 2).approvals[0].approver_id == "bob"
+    assert reloaded.get(tok.token_id).approvals[0].approver_id == "bob"
     reloaded.approve(tok.token_id, APP2, SIG_OK, "r", 2)
     assert reloaded.status(tok.token_id, 2) is TokenStatus.AUTHORIZED
     assert json.loads(path.read_text(encoding="utf-8"))["tokens"]
@@ -244,3 +244,70 @@ def test_intent_digest_is_stable_and_covers_every_field():
     b = Intent(**{**a.__dict__, "policy_version": "p2"})
     assert a.digest() == _intent().digest()
     assert a.digest() != b.digest()
+
+
+# ---------- hardening: commit, file checks, write failures ---------------
+
+
+def test_commit_refuses_negative_amount():
+    e = _engine()
+    with pytest.raises(ValueError):
+        e.commit(RiskDecision.ALLOW, -4000, 1)
+    assert e.window_total(1) == 0
+
+
+def test_commit_refuses_allow_that_review_would_not_give():
+    e = _engine()  # per-transaction cap is 1000
+    with pytest.raises(ValueError):
+        e.commit(RiskDecision.ALLOW, 5000, 1)
+    assert e.window_total(1) == 0
+
+
+def test_hand_edited_authorized_status_is_refused(tmp_path: Path):
+    path = tmp_path / "tokens.json"
+    book = ActionTokenBook(verifier=_verifier, path=path)
+    book.propose(_intent(), REQ, epoch=2)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["tokens"][0]["status"] = "authorized"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ActionTokenError):
+        ActionTokenBook(verifier=_verifier, path=path)
+
+
+def test_forged_approval_in_file_is_refused(tmp_path: Path):
+    path = tmp_path / "tokens.json"
+    book = ActionTokenBook(verifier=_verifier, path=path)
+    tok = book.propose(_intent(), REQ, epoch=2)
+    book.approve(tok.token_id, APP1, SIG_OK, "r", 2)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["tokens"][0]["approvals"][0]["signature"] = "forged"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ActionTokenError):
+        ActionTokenBook(verifier=_verifier, path=path)
+
+
+def test_edited_intent_no_longer_matches_token_id(tmp_path: Path):
+    path = tmp_path / "tokens.json"
+    book = ActionTokenBook(verifier=_verifier, path=path)
+    book.propose(_intent(), REQ, epoch=2)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["tokens"][0]["intent"]["max_value"] = 10**9
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ActionTokenError):
+        ActionTokenBook(verifier=_verifier, path=path)
+
+
+def test_failed_write_leaves_memory_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    book = ActionTokenBook(verifier=_verifier, path=tmp_path / "tokens.json")
+    tok = book.propose(_intent(), REQ, epoch=2)
+
+    def disk_full(self: ActionTokenBook) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ActionTokenBook, "_save", disk_full)
+    with pytest.raises(OSError):
+        book.approve(tok.token_id, APP1, SIG_OK, "r", 2)
+    stored = book.get(tok.token_id)
+    assert stored.approvals == []
+    assert stored.status is TokenStatus.PENDING
+    assert len(book.audit_log()) == 1

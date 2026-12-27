@@ -133,9 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     poller.start()
     book = ActionTokenBook(path=Path(args.action_tokens)) if args.action_tokens else None
     resolver = _build_resolver(p, args)
-    server = ConsoleServer(
-        (host, int(port)), collector, tokens=book, resolve_principal=resolver
-    )
+    server = ConsoleServer((host, int(port)), collector, tokens=book, resolve_principal=resolver)
     log.info("console on http://%s:%s (read-only)", host, port)
     try:
         server.serve_forever()

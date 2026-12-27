@@ -146,9 +146,7 @@ def _get_as(url: str, user: str | None) -> tuple[int, dict[str, object]]:
 
 
 def test_header_from_trusted_proxy_grants_the_listed_role() -> None:
-    ident = ProxyIdentity(
-        frozenset({"127.0.0.1"}), {"vic": frozenset({Role.VIEWER})}
-    )
+    ident = ProxyIdentity(frozenset({"127.0.0.1"}), {"vic": frozenset({Role.VIEWER})})
     gen = _serve(tokens=_book(), resolve_principal=ident)
     base = next(gen)
     try:
