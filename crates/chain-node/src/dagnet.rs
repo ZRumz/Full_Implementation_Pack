@@ -210,6 +210,9 @@ pub const VERTEX_LOG: &str = "dag-vertices.jsonl";
 pub const CERT_LOG: &str = "dag-certs.jsonl";
 /// File, inside the data dir, holding the newest FINAL snapshot.
 pub const SNAPSHOT_FILE: &str = "dag-snapshot.json";
+/// Checkpoint votes this validator signed, one JSON line each, stored before
+/// the vote is sent, so a restart never signs another digest at their height.
+pub const SIGNED_LOG: &str = "dag-signed.jsonl";
 
 /// Appends values as JSON lines and syncs once, so a batch costs one sync.
 fn append_lines<T: serde::Serialize>(path: &Path, items: &[T]) -> anyhow::Result<()> {
@@ -339,6 +342,14 @@ impl Shared {
     fn persist(&self) -> anyhow::Result<()> {
         let dir = self.log.lock().unwrap();
         let mut node = self.node.lock().unwrap();
+        // own checkpoint votes first: they must be on disk before any is sent
+        let signed = node.take_unsaved_votes();
+        if let Some(dir) = dir.as_ref() {
+            if let Err(e) = append_lines(&dir.join(SIGNED_LOG), &signed) {
+                node.requeue_unsaved_votes(signed);
+                return Err(e.context("storing own checkpoint votes"));
+            }
+        }
         let fresh = node.take_fresh();
         let certs = node.take_fresh_certs();
         if let Some(dir) = dir.as_ref() {
@@ -354,6 +365,7 @@ impl Shared {
             if let Some(dir) = dir.as_ref() {
                 rewrite_lines(&dir.join(VERTEX_LOG), &vertices)?;
                 rewrite_lines(&dir.join(CERT_LOG), &node.held_certs())?;
+                rewrite_lines(&dir.join(SIGNED_LOG), &node.own_checkpoint_votes())?;
             }
             tracing::info!(
                 final_height = snap.cert.height,
@@ -371,7 +383,26 @@ impl Shared {
         if let Err(e) = self.persist() {
             warn!(error = %e, "could not store received dag vertices; peers will send them again");
         }
-        self.dispatch(out);
+        self.dispatch(self.hold_unstored_checkpoints(out));
+    }
+
+    /// Drops every checkpoint vote and certificate from `out` while an own
+    /// checkpoint vote is not stored yet: a vote must be on disk before it,
+    /// or a certificate holding it, leaves the node. They go out on a later
+    /// tick, once storing works again.
+    fn hold_unstored_checkpoints(&self, out: Vec<Envelope>) -> Vec<Envelope> {
+        if !self.node.lock().unwrap().has_unsaved_votes() {
+            return out;
+        }
+        warn!("own checkpoint vote not stored yet; holding checkpoint messages back");
+        out.into_iter()
+            .filter(|e| {
+                !matches!(
+                    e.msg,
+                    GossipMessage::CheckpointVote(_) | GossipMessage::CheckpointCert(_)
+                )
+            })
+            .collect()
     }
 
     /// Queues each envelope on its live peer. A message for a peer with no live
@@ -550,11 +581,12 @@ impl DagNet {
             loop {
                 t.tick().await;
                 let out = s.node.lock().unwrap().tick();
-                // a tick can make a checkpoint certificate, which is stored before it is sent
+                // a tick can sign a checkpoint vote or make a certificate; both
+                // are stored before they are sent
                 if let Err(e) = s.persist() {
                     warn!(error = %e, "could not store dag state after a tick");
                 }
-                s.dispatch(out);
+                s.dispatch(s.hold_unstored_checkpoints(out));
             }
         });
 
@@ -612,6 +644,11 @@ impl DagNet {
             node.restore_snapshot(snap)
                 .map_err(|e| anyhow!("restoring the snapshot at height {h}: {e}"))?;
         }
+        // own checkpoint votes before any vertex, so nothing ordered after the
+        // restart can be signed at a height this node already signed
+        for vote in load_lines::<chain_core::finality::Vote>(&dir.join(SIGNED_LOG))? {
+            node.restore_own_vote(vote);
+        }
         let vertices: Vec<Vertex> = load_vertices(&dir.join(VERTEX_LOG))?;
         let mut n = 0;
         for v in vertices {
@@ -642,7 +679,8 @@ impl DagNet {
             .unwrap()
             .propose(round, parents, payload)?;
         self.shared.persist()?;
-        self.shared.dispatch(out);
+        self.shared
+            .dispatch(self.shared.hold_unstored_checkpoints(out));
         Ok(())
     }
 
@@ -1175,6 +1213,14 @@ mod tests {
             // the log holds what memory holds, and the snapshot is on disk
             assert_eq!(load_vertices(&dir.join(VERTEX_LOG)).unwrap().len(), held);
             assert!(dir.join(SNAPSHOT_FILE).exists());
+            // R5: the stored own checkpoint votes were cut with the snapshot
+            let snap = load_snapshot(&dir.join(SNAPSHOT_FILE)).unwrap().unwrap();
+            let signed: Vec<chain_core::finality::Vote> =
+                load_lines(&dir.join(SIGNED_LOG)).unwrap();
+            assert!(
+                signed.iter().all(|v| v.height >= snap.cert.height),
+                "votes below the snapshot are still stored"
+            );
         }
         let final_before = nets[0].with_node(|g| g.final_height());
         drop(nets);
@@ -1310,5 +1356,58 @@ mod tests {
         }
         drop(net);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// R5: every own checkpoint vote is on disk, and a restarted validator
+    /// gets them back before it orders anything, so it cannot sign a second
+    /// digest at a height it signed before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn own_checkpoint_votes_are_stored_and_restored() {
+        let kps = keys(4);
+        let set = set_of(&kps);
+        let dirs: Vec<std::path::PathBuf> = (0..4)
+            .map(|i| scratch_dir(&format!("signed-{i}")))
+            .collect();
+        let nets = cluster_in(&dirs, &kps, &set).await;
+        run_until(&nets, &dirs, 16).await;
+        wait_for("every node has a FINAL checkpoint", || {
+            nets.iter().all(|n| n.with_node(|g| g.final_height()) > 0)
+        })
+        .await;
+        let mut stored = Vec::new();
+        for ((net, dir), kp) in nets.iter().zip(&dirs).zip(&kps) {
+            let votes: Vec<chain_core::finality::Vote> = load_lines(&dir.join(SIGNED_LOG)).unwrap();
+            assert!(!votes.is_empty(), "no own vote stored");
+            assert!(votes.iter().all(|v| v.signer == kp.address()));
+            // everything signed in memory is on disk
+            let held = net.with_node(|n| n.own_checkpoint_votes());
+            for v in &held {
+                assert!(
+                    votes.contains(v),
+                    "vote at {} signed but not stored",
+                    v.height
+                );
+            }
+            assert!(!net.with_node(|n| n.has_unsaved_votes()));
+            stored.push(votes);
+        }
+        drop(nets);
+
+        // restart all four from their directories
+        let nets = cluster_in(&dirs, &kps, &set).await;
+        for (net, votes) in nets.iter().zip(&stored) {
+            let back = net.with_node(|n| n.own_checkpoint_votes());
+            for v in votes {
+                assert!(back.contains(v), "vote at {} not restored", v.height);
+            }
+        }
+        run_until(&nets, &dirs, 24).await;
+        for net in &nets {
+            assert_eq!(net.with_node(|n| n.checkpoint_conflicts()), 0);
+        }
+        drop(nets);
+        for dir in &dirs {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

@@ -296,8 +296,15 @@ async fn main() -> anyhow::Result<()> {
                         dropped_full = d.net.dropped_full(),
                         dropped_offline = d.net.dropped_offline(),
                         equivocations = d.net.with_node(|n| n.dag().evidence().len()),
+                        checkpoint_conflicts = d.net.with_node(|n| n.checkpoint_conflicts()),
                         "dag"
                     );
+                    if d.net.with_node(|n| n.checkpoint_conflicts()) > 0 {
+                        tracing::error!(
+                            "this node computed a checkpoint digest other than one it signed \
+                             before; it refused to sign it (see dag-signed.jsonl)"
+                        );
+                    }
                 }
             }
             _ = round.tick(), if dag.is_some() => {

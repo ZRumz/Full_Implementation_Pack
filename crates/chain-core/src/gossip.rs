@@ -217,6 +217,40 @@ impl Node {
         out
     }
 
+    /// Own checkpoint votes signed since the last call. Store them durably
+    /// before sending anything; on failure hand them back with
+    /// [`Node::requeue_unsaved_votes`].
+    pub fn take_unsaved_votes(&mut self) -> Vec<Vote> {
+        self.fin.take_unsaved()
+    }
+
+    pub fn requeue_unsaved_votes(&mut self, votes: Vec<Vote>) {
+        self.fin.requeue_unsaved(votes);
+    }
+
+    /// Whether an own checkpoint vote is signed but not stored yet. While it
+    /// is, no checkpoint vote or certificate may be sent.
+    pub fn has_unsaved_votes(&self) -> bool {
+        self.fin.has_unsaved()
+    }
+
+    /// Own checkpoint votes held, for rewriting the stored list after a cut.
+    pub fn own_checkpoint_votes(&self) -> Vec<Vote> {
+        self.fin.own_votes()
+    }
+
+    /// Puts back an own checkpoint vote stored before a restart. Call after
+    /// the snapshot is restored and before anything is ordered.
+    pub fn restore_own_vote(&mut self, vote: Vote) -> bool {
+        self.fin.restore_own_vote(vote)
+    }
+
+    /// Times this node computed a checkpoint digest other than the one it
+    /// signed at that height, and refused to sign it.
+    pub fn checkpoint_conflicts(&self) -> u64 {
+        self.fin.conflicts()
+    }
+
     /// Every vertex held, parents before children, for rewriting the vertex log.
     pub fn held_vertices(&self) -> Vec<Vertex> {
         self.dag.in_round_order().cloned().collect()
