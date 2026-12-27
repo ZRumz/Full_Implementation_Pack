@@ -1578,7 +1578,9 @@ mod tests {
             .map(|i| scratch_dir(&format!("signed-{i}")))
             .collect();
         let nets = cluster_in(&dirs, &kps, &set).await;
-        run_until(&nets, &dirs, 16).await;
+        // every vertex and checkpoint vote is synced to disk: alone this takes
+        // about 12 s, beside the rest of the suite about 28 s, so 30 s is too tight
+        run_until_within(&nets, &dirs, 16, 120).await;
         wait_for("every node has a FINAL checkpoint", || {
             nets.iter().all(|n| n.with_node(|g| g.final_height()) > 0)
         })
@@ -1613,7 +1615,7 @@ mod tests {
                 assert!(back.contains(v), "vote at {} not restored", v.height);
             }
         }
-        run_until(&nets, &dirs, 24).await;
+        run_until_within(&nets, &dirs, 24, 120).await;
         for net in &nets {
             assert_eq!(net.with_node(|n| n.checkpoint_conflicts()), 0);
         }
