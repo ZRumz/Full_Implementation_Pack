@@ -70,8 +70,14 @@ pub struct Vertex {
 
 impl Vertex {
     /// Canonical bytes that the signature covers. The id is their digest.
-    pub fn signing_bytes(round: u64, author: &Address, parents: &[Hash], payload: &Hash) -> Vec<u8> {
-        let mut out = Vec::with_capacity(VERTEX_DOMAIN.len() + 8 + 32 + 4 + 32 * parents.len() + 32);
+    pub fn signing_bytes(
+        round: u64,
+        author: &Address,
+        parents: &[Hash],
+        payload: &Hash,
+    ) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(VERTEX_DOMAIN.len() + 8 + 32 + 4 + 32 * parents.len() + 32);
         out.extend_from_slice(VERTEX_DOMAIN);
         out.extend_from_slice(&round.to_be_bytes());
         out.extend_from_slice(&author.0);
@@ -89,18 +95,31 @@ impl Vertex {
         parents.dedup();
         let author = kp.address();
         let signature = kp.sign(&Self::signing_bytes(round, &author, &parents, &payload));
-        Vertex { round, author, parents, payload, signature }
+        Vertex {
+            round,
+            author,
+            parents,
+            payload,
+            signature,
+        }
     }
 
     /// The vertex id: digest of the signed content (the signature is not part of it).
     pub fn id(&self) -> Hash {
-        Hash::digest(&Self::signing_bytes(self.round, &self.author, &self.parents, &self.payload))
+        Hash::digest(&Self::signing_bytes(
+            self.round,
+            &self.author,
+            &self.parents,
+            &self.payload,
+        ))
     }
 
     /// Checks the signature and the canonical form of the parents.
     pub fn verify_signature(&self) -> Result<(), DagError> {
         let msg = Self::signing_bytes(self.round, &self.author, &self.parents, &self.payload);
-        self.author.verify(&msg, &self.signature).map_err(|_| DagError::BadSignature)
+        self.author
+            .verify(&msg, &self.signature)
+            .map_err(|_| DagError::BadSignature)
     }
 }
 
@@ -175,7 +194,9 @@ impl Dag {
 
     /// True when every vertex held for `round` is already ordered (also true for a round with none).
     pub fn round_ordered(&self, round: u64) -> bool {
-        self.round_ids(round).iter().all(|id| self.ordered_set.contains(id))
+        self.round_ids(round)
+            .iter()
+            .all(|id| self.ordered_set.contains(id))
     }
 
     /// Ids of ordered vertices that are still held.
@@ -185,7 +206,10 @@ impl Dag {
 
     /// Held vertices, parents before children (round order, then insertion order).
     pub fn in_round_order(&self) -> impl Iterator<Item = &Vertex> {
-        self.rounds.values().flatten().filter_map(|id| self.vertices.get(id))
+        self.rounds
+            .values()
+            .flatten()
+            .filter_map(|id| self.vertices.get(id))
     }
 
     /// Total ordered ids so far, including those cut away after a checkpoint.
@@ -210,7 +234,10 @@ impl Dag {
 
     /// Cuts the ordered ids before global position `upto`, so they are no longer held.
     pub fn trim_ordered(&mut self, upto: usize) {
-        assert!(upto >= self.base && upto <= self.ordered_len(), "trim outside the ordered sequence");
+        assert!(
+            upto >= self.base && upto <= self.ordered_len(),
+            "trim outside the ordered sequence"
+        );
         self.ordered.drain(..upto - self.base);
         self.base = upto;
     }
@@ -236,7 +263,13 @@ impl Dag {
 
     /// Sets the state of a restored DAG: the ordered tail that starts at `base`,
     /// the floor, and the marks of the ordered ids still held. Call before vertices are restored.
-    pub fn restore_order(&mut self, base: usize, floor: u64, tail: Vec<Hash>, held_ordered: Vec<Hash>) {
+    pub fn restore_order(
+        &mut self,
+        base: usize,
+        floor: u64,
+        tail: Vec<Hash>,
+        held_ordered: Vec<Hash>,
+    ) {
         self.base = base;
         self.floor = floor;
         self.ordered = tail;
@@ -334,7 +367,12 @@ impl Dag {
             return Ok(false);
         }
         if let Some(&kept) = self.slots.get(&(v.round, v.author)) {
-            self.evidence.push(Equivocation { round: v.round, author: v.author, kept, refused: id });
+            self.evidence.push(Equivocation {
+                round: v.round,
+                author: v.author,
+                kept,
+                refused: id,
+            });
             return Err(DagError::Equivocation);
         }
         if v.round < self.floor {
@@ -350,7 +388,9 @@ impl Dag {
             }
             for p in &v.parents {
                 match self.vertices.get(p) {
-                    Some(pv) if pv.round + 1 != v.round => return Err(DagError::WrongParentRound(*p)),
+                    Some(pv) if pv.round + 1 != v.round => {
+                        return Err(DagError::WrongParentRound(*p))
+                    }
                     Some(_) => {}
                     // the parents of the lowest held round were pruned once ordered
                     None if v.round == self.floor => {}
@@ -359,7 +399,10 @@ impl Dag {
             }
             let need = quorum(self.validators.len());
             if v.parents.len() < need {
-                return Err(DagError::TooFewParents { got: v.parents.len(), need });
+                return Err(DagError::TooFewParents {
+                    got: v.parents.len(),
+                    need,
+                });
             }
         }
         self.slots.insert((v.round, v.author), id);
@@ -392,7 +435,9 @@ impl Dag {
         let mut fresh = Vec::new();
         let even_rounds: Vec<u64> = self.rounds.keys().copied().filter(|r| r % 2 == 0).collect();
         for r in even_rounds {
-            let Some(&anchor) = self.slots.get(&(r, self.leader(r))) else { continue };
+            let Some(&anchor) = self.slots.get(&(r, self.leader(r))) else {
+                continue;
+            };
             if self.ordered_set.contains(&anchor) || !eligible.contains(&anchor) {
                 continue;
             }
@@ -401,7 +446,10 @@ impl Dag {
                 .get(&(r + 1))
                 .into_iter()
                 .flatten()
-                .filter(|id| eligible.contains(*id) && self.vertices[*id].parents.binary_search(&anchor).is_ok())
+                .filter(|id| {
+                    eligible.contains(*id)
+                        && self.vertices[*id].parents.binary_search(&anchor).is_ok()
+                })
                 .count();
             if votes >= need_votes {
                 fresh.extend(self.commit_history(anchor, &eligible));
@@ -435,7 +483,9 @@ mod tests {
     use super::*;
 
     fn keys(n: usize) -> Vec<Keypair> {
-        (0..n).map(|i| Keypair::insecure_from_label(&format!("v{i}"))).collect()
+        (0..n)
+            .map(|i| Keypair::insecure_from_label(&format!("v{i}")))
+            .collect()
     }
 
     fn dag_for(kps: &[Keypair]) -> Dag {
@@ -537,11 +587,17 @@ mod tests {
         assert_eq!(dag.insert(ghost), Err(DagError::UnknownAuthor));
 
         let unknown_parent = Vertex::sign(&kps[0], 1, vec![Hash::digest(b"x")], payload(1, 0));
-        assert!(matches!(dag.insert(unknown_parent), Err(DagError::MissingParent(_))));
+        assert!(matches!(
+            dag.insert(unknown_parent),
+            Err(DagError::MissingParent(_))
+        ));
 
         let ids: Vec<Hash> = r0.iter().map(|v| v.id()).collect();
         let thin = Vertex::sign(&kps[0], 1, ids[..2].to_vec(), payload(1, 0));
-        assert_eq!(dag.insert(thin), Err(DagError::TooFewParents { got: 2, need: 3 }));
+        assert_eq!(
+            dag.insert(thin),
+            Err(DagError::TooFewParents { got: 2, need: 3 })
+        );
 
         // signed over the unsorted list, so only the canonical-form check can refuse it
         let mut three = ids[..3].to_vec();
@@ -565,14 +621,21 @@ mod tests {
         let a = Vertex::sign(&kps[1], 0, vec![], payload(0, 1));
         let b = Vertex::sign(&kps[1], 0, vec![], payload(0, 2));
         assert_eq!(dag.insert(a.clone()), Ok(true));
-        assert_eq!(dag.insert(a.clone()), Ok(false), "same vertex twice is harmless");
+        assert_eq!(
+            dag.insert(a.clone()),
+            Ok(false),
+            "same vertex twice is harmless"
+        );
         assert_eq!(dag.insert(b.clone()), Err(DagError::Equivocation));
-        assert_eq!(dag.evidence(), &[Equivocation {
-            round: 0,
-            author: kps[1].address(),
-            kept: a.id(),
-            refused: b.id(),
-        }]);
+        assert_eq!(
+            dag.evidence(),
+            &[Equivocation {
+                round: 0,
+                author: kps[1].address(),
+                kept: a.id(),
+                refused: b.id(),
+            }]
+        );
         assert!(dag.get(&b.id()).is_none());
     }
 
@@ -589,7 +652,10 @@ mod tests {
         // vertices are not in any anchor's past, so they wait for a later anchor.
         assert_eq!(out.len(), 9);
         assert_eq!(dag.ordered(), out.as_slice());
-        assert!(dag.order().is_empty(), "nothing new until more rounds arrive");
+        assert!(
+            dag.order().is_empty(),
+            "nothing new until more rounds arrive"
+        );
     }
 
     #[test]
@@ -646,8 +712,15 @@ mod tests {
                 *m.entry(r).or_default() += 1;
                 m
             });
-        assert_eq!(by_round.get(&2).copied(), Some(3), "round 2 has three vertices, no anchor");
-        assert!(dag.ordered().len() >= 12, "the chain keeps ordering past the skipped leader");
+        assert_eq!(
+            by_round.get(&2).copied(),
+            Some(3),
+            "round 2 has three vertices, no anchor"
+        );
+        assert!(
+            dag.ordered().len() >= 12,
+            "the chain keeps ordering past the skipped leader"
+        );
     }
 
     #[test]
@@ -660,7 +733,11 @@ mod tests {
         feed(&mut dag, &vs[4..5]);
         assert!(dag.order().is_empty(), "one vote is below f+1 = 2");
         feed(&mut dag, &vs[5..6]);
-        assert_eq!(dag.order().len(), 1, "two votes commit the anchor; its history is itself");
+        assert_eq!(
+            dag.order().len(),
+            1,
+            "two votes commit the anchor; its history is itself"
+        );
     }
 
     #[test]
@@ -681,6 +758,9 @@ mod tests {
             feed(&mut live, chunk);
             got.extend(live.order());
         }
-        assert_eq!(got, want, "stopping early never changes what has been emitted");
+        assert_eq!(
+            got, want,
+            "stopping early never changes what has been emitted"
+        );
     }
 }

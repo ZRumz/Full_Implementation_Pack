@@ -97,7 +97,11 @@ impl Certificate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     Vertex(Vertex),
-    Ack { vertex: Hash, signer: Address, signature: Vec<u8> },
+    Ack {
+        vertex: Hash,
+        signer: Address,
+        signature: Vec<u8>,
+    },
     Cert(Certificate),
     Request(Vec<Hash>),
     CheckpointVote(Vote),
@@ -204,7 +208,12 @@ impl Node {
     /// Returns the certificates accepted since the last call, vertex and checkpoint, and clears them.
     pub fn take_fresh_certs(&mut self) -> Vec<CertRecord> {
         let mut out = std::mem::take(&mut self.fresh_certs);
-        out.extend(self.fin.take_fresh().into_iter().map(CertRecord::Checkpoint));
+        out.extend(
+            self.fin
+                .take_fresh()
+                .into_iter()
+                .map(CertRecord::Checkpoint),
+        );
         out
     }
 
@@ -215,7 +224,12 @@ impl Node {
 
     /// Every certificate held, for rewriting the certificate log.
     pub fn held_certs(&self) -> Vec<CertRecord> {
-        let mut out: Vec<CertRecord> = self.certs.values().cloned().map(CertRecord::Vertex).collect();
+        let mut out: Vec<CertRecord> = self
+            .certs
+            .values()
+            .cloned()
+            .map(CertRecord::Vertex)
+            .collect();
         out.extend(self.fin.certs().cloned().map(CertRecord::Checkpoint));
         out
     }
@@ -268,7 +282,9 @@ impl Node {
     /// of the round is ordered. Never goes down.
     pub fn snapshot_floor(&self) -> u64 {
         let floor = self.dag.floor();
-        let Some(top) = self.dag.top_round() else { return floor };
+        let Some(top) = self.dag.top_round() else {
+            return floor;
+        };
         let target = top.saturating_sub(KEEP_ROUNDS);
         let mut f = floor;
         while f < target && self.dag.round_ordered(f) {
@@ -301,7 +317,12 @@ impl Node {
             .filter(|id| self.dag.get(id).is_some_and(|v| v.round >= floor))
             .copied()
             .collect();
-        Some(Snapshot { cert, floor, tail, held_ordered })
+        Some(Snapshot {
+            cert,
+            floor,
+            tail,
+            held_ordered,
+        })
     }
 
     /// Cuts what a stored snapshot makes unnecessary: the ordered ids before its
@@ -326,13 +347,17 @@ impl Node {
     /// before any vertex or certificate is restored. Fails if the certificate does not verify.
     pub fn restore_snapshot(&mut self, s: Snapshot) -> Result<(), String> {
         if !s.cert.verify(&self.set) {
-            return Err(format!("the snapshot certificate at height {} does not verify", s.cert.height));
+            return Err(format!(
+                "the snapshot certificate at height {} does not verify",
+                s.cert.height
+            ));
         }
         let h = s.cert.height;
         let acc = s.cert.digest;
         self.fin.prune_below(h);
         self.fin.restore_cert(s.cert);
-        self.dag.restore_order(h as usize, s.floor, s.tail, s.held_ordered);
+        self.dag
+            .restore_order(h as usize, s.floor, s.tail, s.held_ordered);
         self.chained = h as usize;
         self.acc = acc;
         self.snapped = h;
@@ -388,11 +413,22 @@ impl Node {
 
     fn peers(&self) -> Vec<Address> {
         let me = self.address();
-        self.set.members().iter().copied().filter(|a| *a != me).collect()
+        self.set
+            .members()
+            .iter()
+            .copied()
+            .filter(|a| *a != me)
+            .collect()
     }
 
     fn broadcast(&self, msg: Message) -> Vec<Envelope> {
-        self.peers().into_iter().map(|to| Envelope { to, msg: msg.clone() }).collect()
+        self.peers()
+            .into_iter()
+            .map(|to| Envelope {
+                to,
+                msg: msg.clone(),
+            })
+            .collect()
     }
 
     /// Creates and stores this node's vertex for `round`, then sends it to all peers.
@@ -417,7 +453,11 @@ impl Node {
     pub fn handle(&mut self, from: Address, msg: Message) -> Vec<Envelope> {
         match msg {
             Message::Vertex(v) => self.on_vertex(from, v),
-            Message::Ack { vertex, signer, signature } => {
+            Message::Ack {
+                vertex,
+                signer,
+                signature,
+            } => {
                 // an ack for a vertex we did not author is ignored
                 let _ = self.record_ack(vertex, signer, signature);
                 self.maybe_certify(vertex)
@@ -426,7 +466,10 @@ impl Node {
             Message::Request(ids) => ids
                 .iter()
                 .filter_map(|id| self.dag.get(id).cloned())
-                .map(|v| Envelope { to: from, msg: Message::Vertex(v) })
+                .map(|v| Envelope {
+                    to: from,
+                    msg: Message::Vertex(v),
+                })
                 .collect(),
             Message::CheckpointVote(vote) => match self.fin.add_vote(vote) {
                 Some(cert) => self.broadcast(Message::CheckpointCert(cert)),
@@ -511,14 +554,21 @@ impl Node {
         let missing: Vec<Hash> = if v.round == self.dag.floor() {
             Vec::new()
         } else {
-            v.parents.iter().copied().filter(|p| !self.dag.contains(p)).collect()
+            v.parents
+                .iter()
+                .copied()
+                .filter(|p| !self.dag.contains(p))
+                .collect()
         };
         if !missing.is_empty() {
             if self.buffer.len() >= MAX_BUFFERED {
                 return Vec::new();
             }
             self.buffer.insert(id, v);
-            return vec![Envelope { to: from, msg: Message::Request(missing) }];
+            return vec![Envelope {
+                to: from,
+                msg: Message::Request(missing),
+            }];
         }
         let mut out = Vec::new();
         self.store(v, &mut out);
@@ -556,11 +606,20 @@ impl Node {
         let sig = self.kp.sign(&ack_bytes(&id));
         vec![Envelope {
             to: v.author,
-            msg: Message::Ack { vertex: id, signer: self.address(), signature: sig },
+            msg: Message::Ack {
+                vertex: id,
+                signer: self.address(),
+                signature: sig,
+            },
         }]
     }
 
-    fn record_ack(&mut self, vertex: Hash, signer: Address, signature: Vec<u8>) -> Result<(), DagError> {
+    fn record_ack(
+        &mut self,
+        vertex: Hash,
+        signer: Address,
+        signature: Vec<u8>,
+    ) -> Result<(), DagError> {
         match self.dag.get(&vertex) {
             Some(v) if v.author == self.address() => {}
             _ => return Err(DagError::UnknownAuthor),
@@ -586,7 +645,10 @@ impl Node {
         }
         let mut signers = self.acks.get(&id).cloned().unwrap_or_default();
         signers.sort_by_key(|(a, _)| *a);
-        let cert = Certificate { vertex: id, signers };
+        let cert = Certificate {
+            vertex: id,
+            signers,
+        };
         self.certs.insert(id, cert.clone());
         self.fresh_certs.push(CertRecord::Vertex(cert.clone()));
         self.broadcast(Message::Cert(cert))
@@ -602,7 +664,10 @@ impl Node {
         if known {
             Vec::new()
         } else {
-            vec![Envelope { to: from, msg: Message::Request(vec![c.vertex]) }]
+            vec![Envelope {
+                to: from,
+                msg: Message::Request(vec![c.vertex]),
+            }]
         }
     }
 }
@@ -613,7 +678,9 @@ mod tests {
     use crate::dag::Dag;
 
     fn keys(n: usize) -> Vec<Keypair> {
-        (0..n).map(|i| Keypair::insecure_from_label(&format!("v{i}"))).collect()
+        (0..n)
+            .map(|i| Keypair::insecure_from_label(&format!("v{i}")))
+            .collect()
     }
 
     fn set_of(kps: &[Keypair]) -> ValidatorSet {
@@ -628,7 +695,11 @@ mod tests {
     fn a_child_waits_for_its_parent_and_asks_for_it() {
         let kps = keys(4);
         let set = set_of(&kps);
-        let r0: Vec<Vertex> = kps.iter().enumerate().map(|(i, k)| Vertex::sign(k, 0, vec![], payload(0, i))).collect();
+        let r0: Vec<Vertex> = kps
+            .iter()
+            .enumerate()
+            .map(|(i, k)| Vertex::sign(k, 0, vec![], payload(0, i)))
+            .collect();
         let ids: Vec<Hash> = r0.iter().map(|v| v.id()).collect();
         let child = Vertex::sign(&kps[1], 1, ids[..3].to_vec(), payload(1, 1));
 
@@ -642,7 +713,10 @@ mod tests {
         let mut acks = 0;
         for v in r0 {
             let out = node.handle(v.author, Message::Vertex(v));
-            acks += out.iter().filter(|e| matches!(e.msg, Message::Ack { .. })).count();
+            acks += out
+                .iter()
+                .filter(|e| matches!(e.msg, Message::Ack { .. }))
+                .count();
         }
         assert_eq!(node.buffered(), 0);
         assert!(node.dag().contains(&child.id()));
@@ -668,34 +742,59 @@ mod tests {
         let id = Hash::digest(b"some vertex");
         let sign = |k: &Keypair| (k.address(), k.sign(&ack_bytes(&id)));
 
-        let good = Certificate { vertex: id, signers: vec![sign(&kps[0]), sign(&kps[1]), sign(&kps[2])] };
+        let good = Certificate {
+            vertex: id,
+            signers: vec![sign(&kps[0]), sign(&kps[1]), sign(&kps[2])],
+        };
         assert!(good.verify(&set));
 
-        let short = Certificate { vertex: id, signers: vec![sign(&kps[0]), sign(&kps[1])] };
-        assert!(!short.verify(&set), "two of four is below the quorum of three");
+        let short = Certificate {
+            vertex: id,
+            signers: vec![sign(&kps[0]), sign(&kps[1])],
+        };
+        assert!(
+            !short.verify(&set),
+            "two of four is below the quorum of three"
+        );
 
-        let dup = Certificate { vertex: id, signers: vec![sign(&kps[0]), sign(&kps[0]), sign(&kps[1])] };
+        let dup = Certificate {
+            vertex: id,
+            signers: vec![sign(&kps[0]), sign(&kps[0]), sign(&kps[1])],
+        };
         assert!(!dup.verify(&set), "one validator counted twice");
 
         let outsider = Keypair::insecure_from_label("eve");
         let bad = Certificate {
             vertex: id,
-            signers: vec![sign(&kps[0]), sign(&kps[1]), (outsider.address(), outsider.sign(&ack_bytes(&id)))],
+            signers: vec![
+                sign(&kps[0]),
+                sign(&kps[1]),
+                (outsider.address(), outsider.sign(&ack_bytes(&id))),
+            ],
         };
-        assert!(!bad.verify(&set), "a non-validator signature voids the certificate");
+        assert!(
+            !bad.verify(&set),
+            "a non-validator signature voids the certificate"
+        );
 
         let wrong_vertex = Certificate {
             vertex: Hash::digest(b"other"),
             signers: vec![sign(&kps[0]), sign(&kps[1]), sign(&kps[2])],
         };
-        assert!(!wrong_vertex.verify(&set), "acks for one vertex do not certify another");
+        assert!(
+            !wrong_vertex.verify(&set),
+            "acks for one vertex do not certify another"
+        );
     }
 
     /// Simple deterministic generator, so the lossy schedule is the same on every run.
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0 >> 33
         }
     }
@@ -707,9 +806,14 @@ mod tests {
     enum Fault {
         None,
         /// The last `k` nodes are cut off for `ticks` ticks, then the link heals.
-        Partition { k: usize, ticks: u64 },
+        Partition {
+            k: usize,
+            ticks: u64,
+        },
         /// The last `k` nodes crash and never come back.
-        Crash { k: usize },
+        Crash {
+            k: usize,
+        },
     }
 
     struct Run {
@@ -729,7 +833,13 @@ mod tests {
 
     /// Delivers queued messages in a random order, dropping some. Messages to or
     /// from a cut node are always dropped.
-    fn pump(nodes: &mut [Node], queue: &mut Queue, rng: &mut Lcg, drop_per_mille: u64, cut: &BTreeSet<Address>) {
+    fn pump(
+        nodes: &mut [Node],
+        queue: &mut Queue,
+        rng: &mut Lcg,
+        drop_per_mille: u64,
+        cut: &BTreeSet<Address>,
+    ) {
         while !queue.is_empty() {
             let i = (rng.next() as usize) % queue.len();
             let (from, to, msg) = queue.swap_remove(i);
@@ -772,14 +882,23 @@ mod tests {
                 let mut waited = 0;
                 while !prev.iter().all(|p| nodes[idx].dag().contains(p)) {
                     waited += 1;
-                    assert!(waited < 500, "node {i} never got round {} parents", r.saturating_sub(1));
+                    assert!(
+                        waited < 500,
+                        "node {i} never got round {} parents",
+                        r.saturating_sub(1)
+                    );
                     tick_all(&mut nodes, &mut queue);
                     pump(&mut nodes, &mut queue, &mut rng, drop, &none);
                 }
                 let out = nodes[idx].propose(r, prev.clone(), payload(r, i)).unwrap();
                 let me = nodes[idx].address();
                 queue.extend(out.into_iter().map(|e| (me, e.to, e.msg)));
-                let id = nodes[idx].dag().vertices_of(me).find(|v| v.round == r).unwrap().id();
+                let id = nodes[idx]
+                    .dag()
+                    .vertices_of(me)
+                    .find(|v| v.round == r)
+                    .unwrap()
+                    .id();
                 now.push(id);
                 all_ids.push(id);
                 pump(&mut nodes, &mut queue, &mut rng, drop, &none);
@@ -820,14 +939,25 @@ mod tests {
             tick_all(&mut nodes, &mut queue);
             pump(&mut nodes, &mut queue, &mut rng, drop, after);
         }
-        Run { nodes, ids: all_ids, kps, live, before_fault, during_fault }
+        Run {
+            nodes,
+            ids: all_ids,
+            kps,
+            live,
+            before_fault,
+            during_fault,
+        }
     }
 
     /// The height the live nodes must reach: the largest checkpoint their common prefix covers.
     fn expected_final(run: &Run) -> u64 {
         let len = run.nodes[run.live[0]].dag().ordered().len() as u64;
         for &i in &run.live {
-            assert_eq!(run.nodes[i].dag().ordered().len() as u64, len, "live nodes ordered different lengths");
+            assert_eq!(
+                run.nodes[i].dag().ordered().len() as u64,
+                len,
+                "live nodes ordered different lengths"
+            );
         }
         (len / CHECKPOINT_EVERY) * CHECKPOINT_EVERY
     }
@@ -855,13 +985,20 @@ mod tests {
             assert_eq!(nd.dag().len(), run.ids.len());
             assert_eq!(nd.buffered(), 0);
             for id in &run.ids {
-                assert!(nd.certificate(id).is_some(), "every node holds a certificate for every vertex");
+                assert!(
+                    nd.certificate(id).is_some(),
+                    "every node holds a certificate for every vertex"
+                );
             }
         }
         let want = expected_final(&run);
         assert!(want > 0, "enough is ordered to reach a checkpoint");
         for nd in &run.nodes {
-            assert_eq!(nd.final_height(), want, "prefix up to the checkpoint is FINAL");
+            assert_eq!(
+                nd.final_height(),
+                want,
+                "prefix up to the checkpoint is FINAL"
+            );
         }
     }
 
@@ -871,23 +1008,38 @@ mod tests {
         let set = set_of(&run.kps);
         let mut reference = Dag::new(set);
         for nd in &run.nodes {
-            assert_eq!(nd.dag().len(), run.ids.len(), "every node has every vertex despite 30% loss");
+            assert_eq!(
+                nd.dag().len(),
+                run.ids.len(),
+                "every node has every vertex despite 30% loss"
+            );
         }
         let source = &run.nodes[0];
         for id in &run.ids {
-            reference.insert(source.dag().get(id).unwrap().clone()).unwrap();
+            reference
+                .insert(source.dag().get(id).unwrap().clone())
+                .unwrap();
             reference.certify(*id);
         }
         reference.order();
         let want = reference.ordered().to_vec();
         assert!(!want.is_empty());
         for nd in &run.nodes {
-            assert_eq!(nd.dag().ordered(), want.as_slice(), "node {:?} orders differently", nd.address());
+            assert_eq!(
+                nd.dag().ordered(),
+                want.as_slice(),
+                "node {:?} orders differently",
+                nd.address()
+            );
         }
         let final_at = expected_final(&run);
         assert!(final_at > 0);
         for nd in &run.nodes {
-            assert_eq!(nd.final_height(), final_at, "every node reaches the same FINAL height under loss");
+            assert_eq!(
+                nd.final_height(),
+                final_at,
+                "every node reaches the same FINAL height under loss"
+            );
         }
     }
 
@@ -897,7 +1049,11 @@ mod tests {
             let run = run(4, 4, 400, seed, Fault::None);
             let want = expected_final(&run);
             for nd in &run.nodes {
-                assert_eq!(nd.dag().len(), run.ids.len(), "seed {seed}: a node is missing vertices");
+                assert_eq!(
+                    nd.dag().len(),
+                    run.ids.len(),
+                    "seed {seed}: a node is missing vertices"
+                );
                 assert_eq!(nd.buffered(), 0, "seed {seed}: a node is still buffering");
                 assert_eq!(nd.final_height(), want, "seed {seed}: FINAL differs");
             }
@@ -911,21 +1067,39 @@ mod tests {
         let want = expected_final(&run);
         assert!(want > 0);
         for &i in &run.live {
-            assert_eq!(run.nodes[i].final_height(), want, "live node {i} must finalize");
+            assert_eq!(
+                run.nodes[i].final_height(),
+                want,
+                "live node {i} must finalize"
+            );
         }
-        assert_eq!(run.nodes[3].final_height(), run.before_fault[3], "the crashed node gains nothing");
+        assert_eq!(
+            run.nodes[3].final_height(),
+            run.before_fault[3],
+            "the crashed node gains nothing"
+        );
     }
 
     #[test]
     fn a_partition_below_quorum_stalls_and_resumes_after_it_heals() {
         // n=4, f=1, quorum 3: cutting off two nodes leaves neither side a quorum.
         let run = run(4, 5, 0, 5, Fault::Partition { k: 2, ticks: 150 });
-        assert!(run.before_fault.iter().all(|&h| h == 0), "the cut starts before anything is final");
-        assert_eq!(run.during_fault, run.before_fault, "no node finalizes while the cut lasts");
+        assert!(
+            run.before_fault.iter().all(|&h| h == 0),
+            "the cut starts before anything is final"
+        );
+        assert_eq!(
+            run.during_fault, run.before_fault,
+            "no node finalizes while the cut lasts"
+        );
         let want = expected_final(&run);
         assert!(want > 0);
         for nd in &run.nodes {
-            assert_eq!(nd.final_height(), want, "after healing every node reaches FINAL");
+            assert_eq!(
+                nd.final_height(),
+                want,
+                "after healing every node reaches FINAL"
+            );
         }
     }
 
@@ -940,7 +1114,11 @@ mod tests {
             let v = Vertex::sign(&kps[1], 1, vec![parent], payload(1, i));
             node.handle(kps[1].address(), Message::Vertex(v));
         }
-        assert_eq!(node.buffered(), MAX_BUFFERED, "orphans beyond the bound are refused");
+        assert_eq!(
+            node.buffered(),
+            MAX_BUFFERED,
+            "orphans beyond the bound are refused"
+        );
     }
 
     /// Own vertices without a certificate are re-sent a window at a time, so one tick
@@ -960,7 +1138,12 @@ mod tests {
                 if i == 0 {
                     // no acks ever come back, so none of these is certified
                     node.propose(r, prev.clone(), payload(r, i)).unwrap();
-                    let id = node.dag().vertices_of(me).find(|v| v.round == r).unwrap().id();
+                    let id = node
+                        .dag()
+                        .vertices_of(me)
+                        .find(|v| v.round == r)
+                        .unwrap()
+                        .id();
                     mine.push(id);
                     now.push(id);
                 } else {
@@ -982,10 +1165,18 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert!(sent.len() <= RESEND_PER_TICK * 3, "one tick sent {} own vertices", sent.len());
+            assert!(
+                sent.len() <= RESEND_PER_TICK * 3,
+                "one tick sent {} own vertices",
+                sent.len()
+            );
             seen.extend(sent);
         }
-        assert_eq!(seen.len(), mine.len(), "a few ticks reach every uncertified vertex");
+        assert_eq!(
+            seen.len(),
+            mine.len(),
+            "a few ticks reach every uncertified vertex"
+        );
     }
 
     /// Certificates and checkpoints are kept on disk and come back on restart,
@@ -1005,13 +1196,19 @@ mod tests {
         assert_eq!(back.final_height(), original.final_height());
         assert_eq!(back.final_digest(), original.final_digest());
         for id in &run.ids {
-            assert!(back.certificate(id).is_some(), "a vertex certificate came back");
+            assert!(
+                back.certificate(id).is_some(),
+                "a vertex certificate came back"
+            );
         }
         // no snapshot here, so the whole ordered sequence is rebuilt from the restored DAG
         let rebuilt = back.order();
         assert_eq!(back.dag().ordered(), original.dag().ordered());
         assert_eq!(rebuilt.len(), original.dag().ordered().len());
-        assert!(back.take_fresh_certs().is_empty(), "restored certificates are not stored twice");
+        assert!(
+            back.take_fresh_certs().is_empty(),
+            "restored certificates are not stored twice"
+        );
         assert!(back.take_fresh().is_empty());
     }
 
@@ -1028,23 +1225,39 @@ mod tests {
         let mut nodes = run.nodes;
         let mut snap0 = None;
         for (i, nd) in nodes.iter_mut().enumerate() {
-            let snap = nd.plan_snapshot().expect("a FINAL checkpoint is ready to snapshot");
+            let snap = nd
+                .plan_snapshot()
+                .expect("a FINAL checkpoint is ready to snapshot");
             nd.apply_snapshot(&snap);
             if i == 0 {
                 snap0 = Some(snap);
             }
             assert!(nd.dag().floor() > 0, "old rounds are cut");
-            assert!(nd.dag().len() < held_before, "fewer vertices are held after the cut");
-            assert_eq!(nd.ordered_len(), want_len, "cutting does not change the ordered length");
+            assert!(
+                nd.dag().len() < held_before,
+                "fewer vertices are held after the cut"
+            );
+            assert_eq!(
+                nd.ordered_len(),
+                want_len,
+                "cutting does not change the ordered length"
+            );
             assert_eq!(nd.final_height(), want_final);
-            assert!(nd.plan_snapshot().is_none(), "the same checkpoint is not snapshotted twice");
+            assert!(
+                nd.plan_snapshot().is_none(),
+                "the same checkpoint is not snapshotted twice"
+            );
         }
         let snap = snap0.unwrap();
 
         // a snapshot whose certificate does not verify is refused
         let mut forged = snap.clone();
         forged.cert.digest = Hash::digest(b"forged");
-        assert!(Node::new(Keypair::insecure_from_label("v0"), set_of(&run.kps)).restore_snapshot(forged).is_err());
+        assert!(
+            Node::new(Keypair::insecure_from_label("v0"), set_of(&run.kps))
+                .restore_snapshot(forged)
+                .is_err()
+        );
 
         let mut back = Node::new(Keypair::insecure_from_label("v0"), set_of(&run.kps));
         back.restore_snapshot(snap).unwrap();
@@ -1054,10 +1267,16 @@ mod tests {
         for rec in nodes[0].held_certs() {
             back.restore_cert(rec);
         }
-        assert!(back.order().is_empty(), "nothing is ordered twice after the restore");
+        assert!(
+            back.order().is_empty(),
+            "nothing is ordered twice after the restore"
+        );
         assert_eq!(back.ordered_len(), want_len);
         assert_eq!(back.final_height(), want_final);
         assert_eq!(back.final_digest(), nodes[0].final_digest());
-        assert_eq!(back.dag().ordered_from(back.dag().base()), nodes[0].dag().ordered_from(nodes[0].dag().base()));
+        assert_eq!(
+            back.dag().ordered_from(back.dag().base()),
+            nodes[0].dag().ordered_from(nodes[0].dag().base())
+        );
     }
 }

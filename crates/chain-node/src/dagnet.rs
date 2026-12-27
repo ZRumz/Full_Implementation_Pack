@@ -29,7 +29,9 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Context};
 use chain_core::consensus::ValidatorSet;
 use chain_core::dag::{quorum, Vertex};
-use chain_core::gossip::{CertRecord, Envelope, Message as GossipMessage, Node as GossipNode, Snapshot};
+use chain_core::gossip::{
+    CertRecord, Envelope, Message as GossipMessage, Node as GossipNode, Snapshot,
+};
 use chain_core::{Address, Hash, Keypair};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -56,9 +58,18 @@ const SET_DOMAIN: &[u8] = b"agentnet/dagnet/set/v1";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Wire {
-    Hello { version: u32, address: Address, set: Hash, nonce: Hash },
-    Prove { signature: Vec<u8> },
-    Gossip { msg: GossipMessage },
+    Hello {
+        version: u32,
+        address: Address,
+        set: Hash,
+        nonce: Hash,
+    },
+    Prove {
+        signature: Vec<u8>,
+    },
+    Gossip {
+        msg: GossipMessage,
+    },
 }
 
 /// Hash of the validator set, independent of the order the addresses were given in.
@@ -94,7 +105,11 @@ fn fresh_nonce(me: &Address) -> Hash {
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, wire: &Wire) -> anyhow::Result<()> {
     let body = serde_json::to_vec(wire)?;
-    ensure!(body.len() <= MAX_FRAME, "frame of {} bytes exceeds the limit", body.len());
+    ensure!(
+        body.len() <= MAX_FRAME,
+        "frame of {} bytes exceeds the limit",
+        body.len()
+    );
     w.write_u32(body.len() as u32).await?;
     w.write_all(&body).await?;
     w.flush().await?;
@@ -122,12 +137,25 @@ async fn handshake(
     let my_nonce = fresh_nonce(&me);
     write_frame(
         stream,
-        &Wire::Hello { version: DAG_PROTOCOL_VERSION, address: me, set: set_hash, nonce: my_nonce },
+        &Wire::Hello {
+            version: DAG_PROTOCOL_VERSION,
+            address: me,
+            set: set_hash,
+            nonce: my_nonce,
+        },
     )
     .await?;
     let (peer, peer_nonce) = match read_frame(stream).await? {
-        Wire::Hello { version, address, set: theirs, nonce } => {
-            ensure!(version == DAG_PROTOCOL_VERSION, "peer speaks dag protocol {version}");
+        Wire::Hello {
+            version,
+            address,
+            set: theirs,
+            nonce,
+        } => {
+            ensure!(
+                version == DAG_PROTOCOL_VERSION,
+                "peer speaks dag protocol {version}"
+            );
             ensure!(theirs == set_hash, "peer has a different validator set");
             ensure!(set.contains(&address), "peer {address} is not a validator");
             ensure!(address != me, "peer claims our own address");
@@ -138,8 +166,13 @@ async fn handshake(
         }
         _ => bail!("expected hello"),
     };
-    write_frame(stream, &Wire::Prove { signature: kp.sign(&prove_bytes(&peer_nonce, &me, &set_hash)) })
-        .await?;
+    write_frame(
+        stream,
+        &Wire::Prove {
+            signature: kp.sign(&prove_bytes(&peer_nonce, &me, &set_hash)),
+        },
+    )
+    .await?;
     match read_frame(stream).await? {
         Wire::Prove { signature } => {
             peer.verify(&prove_bytes(&my_nonce, &peer, &set_hash), &signature)
@@ -189,7 +222,10 @@ fn append_lines<T: serde::Serialize>(path: &Path, items: &[T]) -> anyhow::Result
         bytes.extend(serde_json::to_vec(item)?);
         bytes.push(b'\n');
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     f.write_all(&bytes)?;
     f.sync_data()?;
     Ok(())
@@ -206,7 +242,8 @@ fn append_line<T: serde::Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    let mut f =
+        std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
@@ -257,9 +294,11 @@ pub fn load_vertices(path: &Path) -> anyhow::Result<Vec<Vertex>> {
 /// atomically, so one that does not parse is damage, and is an error.
 fn load_snapshot(path: &Path) -> anyhow::Result<Option<Snapshot>> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice(&bytes).with_context(|| format!("{} is not a snapshot", path.display()))?,
-        )),
+        Ok(bytes) => {
+            Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
+                format!("{} is not a snapshot", path.display())
+            })?))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
@@ -372,7 +411,13 @@ async fn dial_forever(shared: Arc<Shared>, validator: Address, addr: SocketAddr)
     loop {
         match TcpStream::connect(addr).await {
             Ok(mut stream) => {
-                let hs = handshake(&mut stream, &shared.kp, &shared.set, shared.set_hash, Some(validator));
+                let hs = handshake(
+                    &mut stream,
+                    &shared.kp,
+                    &shared.set,
+                    shared.set_hash,
+                    Some(validator),
+                );
                 match timeout(HANDSHAKE, hs).await {
                     Ok(Ok(peer)) => run_session(shared.clone(), stream, peer).await,
                     Ok(Err(e)) => warn!(%addr, error = %e, "dag handshake refused"),
@@ -394,7 +439,9 @@ pub struct RoundStore {
 
 impl RoundStore {
     pub fn open(dir: &Path) -> Self {
-        RoundStore { path: dir.join("dag-round") }
+        RoundStore {
+            path: dir.join("dag-round"),
+        }
     }
 
     /// The stored round, or 0 when nothing was stored yet.
@@ -431,7 +478,11 @@ pub struct DagNet {
 }
 
 impl DagNet {
-    pub async fn bind(kp: Keypair, set: ValidatorSet, listen: SocketAddr) -> anyhow::Result<DagNet> {
+    pub async fn bind(
+        kp: Keypair,
+        set: ValidatorSet,
+        listen: SocketAddr,
+    ) -> anyhow::Result<DagNet> {
         let listener = TcpListener::bind(listen).await?;
         let local_addr = listener.local_addr()?;
         let set_hash = set_digest(&set);
@@ -495,8 +546,14 @@ impl DagNet {
 
     /// Dials `validator` at `addr` and keeps redialing. Only validators in the set are accepted.
     pub fn add_peer(&self, validator: Address, addr: SocketAddr) -> anyhow::Result<()> {
-        ensure!(self.shared.set.contains(&validator), "{validator} is not a validator");
-        ensure!(validator != self.shared.kp.address(), "cannot dial ourselves");
+        ensure!(
+            self.shared.set.contains(&validator),
+            "{validator} is not a validator"
+        );
+        ensure!(
+            validator != self.shared.kp.address(),
+            "cannot dial ourselves"
+        );
         let s = self.shared.clone();
         self.shared.spawn(dial_forever(s, validator, addr));
         Ok(())
@@ -531,13 +588,17 @@ impl DagNet {
         let mut node = self.shared.node.lock().unwrap();
         if let Some(snap) = load_snapshot(&dir.join(SNAPSHOT_FILE))? {
             let h = snap.cert.height;
-            node.restore_snapshot(snap).map_err(|e| anyhow!("restoring the snapshot at height {h}: {e}"))?;
+            node.restore_snapshot(snap)
+                .map_err(|e| anyhow!("restoring the snapshot at height {h}: {e}"))?;
         }
         let vertices: Vec<Vertex> = load_vertices(&dir.join(VERTEX_LOG))?;
         let mut n = 0;
         for v in vertices {
             let id = v.id();
-            if node.restore(v).with_context(|| format!("restoring vertex {id} from {}", dir.display()))? {
+            if node
+                .restore(v)
+                .with_context(|| format!("restoring vertex {id} from {}", dir.display()))?
+            {
                 n += 1;
             }
         }
@@ -553,7 +614,12 @@ impl DagNet {
     /// The vertex is stored first, so a restart finds it. If storing fails, the
     /// vertex is not sent, and the error is returned.
     pub fn propose(&self, round: u64, parents: Vec<Hash>, payload: Hash) -> anyhow::Result<()> {
-        let out = self.shared.node.lock().unwrap().propose(round, parents, payload)?;
+        let out = self
+            .shared
+            .node
+            .lock()
+            .unwrap()
+            .propose(round, parents, payload)?;
         self.shared.persist()?;
         self.shared.dispatch(out);
         Ok(())
@@ -594,7 +660,11 @@ impl DagNet {
                 .dag()
                 .round_ids(round - 1)
                 .iter()
-                .filter(|id| node.dag().get(id).is_some_and(|v| self.shared.set.contains(&v.author)))
+                .filter(|id| {
+                    node.dag()
+                        .get(id)
+                        .is_some_and(|v| self.shared.set.contains(&v.author))
+                })
                 .copied()
                 .collect();
             // one vertex per author: an equivocating author must not count twice
@@ -633,7 +703,9 @@ mod tests {
     use std::time::Instant;
 
     fn keys(n: usize) -> Vec<Keypair> {
-        (0..n).map(|i| Keypair::insecure_from_label(&format!("net-v{i}"))).collect()
+        (0..n)
+            .map(|i| Keypair::insecure_from_label(&format!("net-v{i}")))
+            .collect()
     }
 
     fn set_of(kps: &[Keypair]) -> ValidatorSet {
@@ -654,7 +726,11 @@ mod tests {
         let set = set_of(&kps);
         let mut nets = Vec::new();
         for kp in &kps {
-            nets.push(DagNet::bind(kp.clone(), set.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap());
+            nets.push(
+                DagNet::bind(kp.clone(), set.clone(), "127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap(),
+            );
         }
         for (i, net) in nets.iter().enumerate() {
             for (j, other) in nets.iter().enumerate() {
@@ -681,12 +757,20 @@ mod tests {
             for (i, net) in nets.iter().enumerate() {
                 let parents = prev.clone();
                 wait_for("previous round delivered", || {
-                    parents.iter().all(|p| net.with_node(|n| n.dag().contains(p)))
+                    parents
+                        .iter()
+                        .all(|p| net.with_node(|n| n.dag().contains(p)))
                 })
                 .await;
                 let payload = Hash::digest(format!("tx-{r}-{i}").as_bytes());
                 net.propose(r, parents, payload).unwrap();
-                let id = net.with_node(|n| n.dag().vertices_of(kps[i].address()).find(|v| v.round == r).unwrap().id());
+                let id = net.with_node(|n| {
+                    n.dag()
+                        .vertices_of(kps[i].address())
+                        .find(|v| v.round == r)
+                        .unwrap()
+                        .id()
+                });
                 now.push(id);
             }
             prev = now;
@@ -694,8 +778,14 @@ mod tests {
 
         // every node has the same ordered prefix and the same FINAL height
         wait_for("all nodes agree on order and FINAL", || {
-            let lens: Vec<usize> = nets.iter().map(|n| n.with_node(|g| g.ordered_len())).collect();
-            let finals: Vec<u64> = nets.iter().map(|n| n.with_node(|g| g.final_height())).collect();
+            let lens: Vec<usize> = nets
+                .iter()
+                .map(|n| n.with_node(|g| g.ordered_len()))
+                .collect();
+            let finals: Vec<u64> = nets
+                .iter()
+                .map(|n| n.with_node(|g| g.final_height()))
+                .collect();
             lens.iter().all(|l| *l == lens[0])
                 && lens[0] >= 4
                 && finals.iter().all(|f| *f == finals[0] && *f > 0)
@@ -708,11 +798,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_round_waits_for_a_quorum_and_is_saved_before_it_is_signed() {
         let (nets, _kps) = loopback(4).await;
-        wait_for("every node connected", || nets.iter().all(|n| n.connected() == 3)).await;
+        wait_for("every node connected", || {
+            nets.iter().all(|n| n.connected() == 3)
+        })
+        .await;
         let payload = Hash::digest(b"tip");
 
         // a failed save signs nothing and keeps the round
-        assert!(nets[0].step(payload, |_| Err(anyhow!("disk full"))).is_err());
+        assert!(nets[0]
+            .step(payload, |_| Err(anyhow!("disk full")))
+            .is_err());
         assert_eq!(nets[0].next_round(), 0);
         assert!(nets[0].with_node(|n| n.dag().round_ids(0).is_empty()));
 
@@ -734,7 +829,10 @@ mod tests {
         for net in &nets[1..] {
             assert_eq!(net.step(payload, |_| Ok(())).unwrap(), Some(0));
         }
-        wait_for("three round-0 vertices", || nets[0].with_node(|n| n.dag().round_ids(0).len()) >= 3).await;
+        wait_for("three round-0 vertices", || {
+            nets[0].with_node(|n| n.dag().round_ids(0).len()) >= 3
+        })
+        .await;
         assert_eq!(nets[0].step(payload, |_| Ok(())).unwrap(), Some(1));
         assert_eq!(nets[0].next_round(), 2);
     }
@@ -745,7 +843,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn finality_keeps_moving_on_a_long_run_over_tcp() {
         let (nets, _kps) = loopback(4).await;
-        wait_for("every node connected", || nets.iter().all(|n| n.connected() == 3)).await;
+        wait_for("every node connected", || {
+            nets.iter().all(|n| n.connected() == 3)
+        })
+        .await;
         let payload = Hash::digest(b"tip");
         let mut mid = 0;
         for i in 0..400 {
@@ -757,15 +858,26 @@ mod tests {
                 mid = nets[0].with_node(|n| n.final_height());
             }
         }
-        let finals = || -> Vec<u64> { nets.iter().map(|n| n.with_node(|g| g.final_height())).collect() };
-        wait_for("all nodes agree on a FINAL past the middle of the run", || {
-            let f = finals();
-            f.iter().all(|x| *x == f[0]) && f[0] > mid
-        })
+        let finals = || -> Vec<u64> {
+            nets.iter()
+                .map(|n| n.with_node(|g| g.final_height()))
+                .collect()
+        };
+        wait_for(
+            "all nodes agree on a FINAL past the middle of the run",
+            || {
+                let f = finals();
+                f.iter().all(|x| *x == f[0]) && f[0] > mid
+            },
+        )
         .await;
         let full: u64 = nets.iter().map(|n| n.dropped_full()).sum();
         let offline: u64 = nets.iter().map(|n| n.dropped_offline()).sum();
-        eprintln!("long run: FINAL {} (at the middle {}), full queues {full}, offline peers {offline}", finals()[0], mid);
+        eprintln!(
+            "long run: FINAL {} (at the middle {}), full queues {full}, offline peers {offline}",
+            finals()[0],
+            mid
+        );
     }
 
     /// A message for a peer with no live connection is counted as offline and is
@@ -774,17 +886,29 @@ mod tests {
     async fn messages_for_an_offline_peer_are_counted_apart_from_a_full_queue() {
         let kps = keys(4);
         let set = set_of(&kps);
-        let net = DagNet::bind(kps[0].clone(), set, "127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let env = |to: Address| Envelope { to, msg: GossipMessage::Request(vec![]) };
+        let net = DagNet::bind(kps[0].clone(), set, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let env = |to: Address| Envelope {
+            to,
+            msg: GossipMessage::Request(vec![]),
+        };
 
         net.shared.dispatch(vec![env(kps[1].address())]);
         assert_eq!((net.dropped_offline(), net.dropped_full()), (1, 0));
-        assert!(net.shared.peers.lock().unwrap().is_empty(), "nothing is queued for an offline peer");
+        assert!(
+            net.shared.peers.lock().unwrap().is_empty(),
+            "nothing is queued for an offline peer"
+        );
 
         // a live peer whose queue holds its one message is full
         let (tx, _rx) = mpsc::channel::<GossipMessage>(1);
         tx.try_send(GossipMessage::Request(vec![])).unwrap();
-        net.shared.peers.lock().unwrap().insert(kps[1].address(), (99, tx));
+        net.shared
+            .peers
+            .lock()
+            .unwrap()
+            .insert(kps[1].address(), (99, tx));
         net.shared.dispatch(vec![env(kps[1].address())]);
         assert_eq!((net.dropped_offline(), net.dropped_full()), (1, 1));
     }
@@ -793,32 +917,43 @@ mod tests {
     async fn a_peer_without_the_validator_key_is_refused() {
         let kps = keys(4);
         let set = set_of(&kps);
-        let victim = DagNet::bind(kps[0].clone(), set.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let victim = DagNet::bind(kps[0].clone(), set.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
 
         // claims to be validator 1 but signs the proof with another key
         let eve = Keypair::insecure_from_label("eve");
         let mut s = TcpStream::connect(victim.local_addr()).await.unwrap();
         let set_hash = set_digest(&set);
-        write_frame(&mut s, &Wire::Hello {
-            version: DAG_PROTOCOL_VERSION,
-            address: kps[1].address(),
-            set: set_hash,
-            nonce: fresh_nonce(&kps[1].address()),
-        })
+        write_frame(
+            &mut s,
+            &Wire::Hello {
+                version: DAG_PROTOCOL_VERSION,
+                address: kps[1].address(),
+                set: set_hash,
+                nonce: fresh_nonce(&kps[1].address()),
+            },
+        )
         .await
         .unwrap();
         let victim_nonce = match read_frame(&mut s).await.unwrap() {
             Wire::Hello { nonce, .. } => nonce,
             other => panic!("expected hello, got {other:?}"),
         };
-        write_frame(&mut s, &Wire::Prove {
-            signature: eve.sign(&prove_bytes(&victim_nonce, &kps[1].address(), &set_hash)),
-        })
+        write_frame(
+            &mut s,
+            &Wire::Prove {
+                signature: eve.sign(&prove_bytes(&victim_nonce, &kps[1].address(), &set_hash)),
+            },
+        )
         .await
         .unwrap();
         // the victim sent its own proof before checking ours; then it must close
         assert!(matches!(read_frame(&mut s).await, Ok(Wire::Prove { .. })));
-        assert!(read_frame(&mut s).await.is_err(), "victim must close the connection");
+        assert!(
+            read_frame(&mut s).await.is_err(),
+            "victim must close the connection"
+        );
         assert_eq!(victim.connected(), 0);
     }
 
@@ -826,18 +961,26 @@ mod tests {
     async fn a_peer_on_another_validator_set_is_refused() {
         let kps = keys(4);
         let set = set_of(&kps);
-        let victim = DagNet::bind(kps[0].clone(), set, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let victim = DagNet::bind(kps[0].clone(), set, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
         let mut s = TcpStream::connect(victim.local_addr()).await.unwrap();
-        write_frame(&mut s, &Wire::Hello {
-            version: DAG_PROTOCOL_VERSION,
-            address: kps[1].address(),
-            set: Hash::digest(b"some other set"),
-            nonce: fresh_nonce(&kps[1].address()),
-        })
+        write_frame(
+            &mut s,
+            &Wire::Hello {
+                version: DAG_PROTOCOL_VERSION,
+                address: kps[1].address(),
+                set: Hash::digest(b"some other set"),
+                nonce: fresh_nonce(&kps[1].address()),
+            },
+        )
         .await
         .unwrap();
         let _ = read_frame(&mut s).await;
-        assert!(read_frame(&mut s).await.is_err(), "a different validator set ends the connection");
+        assert!(
+            read_frame(&mut s).await.is_err(),
+            "a different validator set ends the connection"
+        );
         assert_eq!(victim.connected(), 0);
     }
 
@@ -851,18 +994,30 @@ mod tests {
     }
 
     fn scratch_dir(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("agentnet-dagnet-{}-{name}-{nanos}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agentnet-dagnet-{}-{name}-{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     /// Binds one node per validator, each on its own data dir, restores it and
     /// connects the whole set.
-    async fn cluster_in(dirs: &[std::path::PathBuf], kps: &[Keypair], set: &ValidatorSet) -> Vec<DagNet> {
+    async fn cluster_in(
+        dirs: &[std::path::PathBuf],
+        kps: &[Keypair],
+        set: &ValidatorSet,
+    ) -> Vec<DagNet> {
         let mut nets = Vec::new();
         for (kp, dir) in kps.iter().zip(dirs) {
-            let net = DagNet::bind(kp.clone(), set.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let net = DagNet::bind(kp.clone(), set.clone(), "127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
             net.restore_from(dir).unwrap();
             net.resume_at(RoundStore::open(dir).load().unwrap());
             nets.push(net);
@@ -874,7 +1029,10 @@ mod tests {
                 }
             }
         }
-        wait_for("every node connected", || nets.iter().all(|n| n.connected() == 3)).await;
+        wait_for("every node connected", || {
+            nets.iter().all(|n| n.connected() == 3)
+        })
+        .await;
         nets
     }
 
@@ -885,7 +1043,12 @@ mod tests {
 
     /// As [`run_until`], failing after `secs` seconds. Every vertex and certificate
     /// is synced to disk, so a long run on a slow disk needs more time.
-    async fn run_until_within(nets: &[DagNet], dirs: &[std::path::PathBuf], target: u64, secs: u64) {
+    async fn run_until_within(
+        nets: &[DagNet],
+        dirs: &[std::path::PathBuf],
+        target: u64,
+        secs: u64,
+    ) {
         let payload = Hash::digest(b"tip");
         let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
@@ -900,7 +1063,13 @@ mod tests {
             if Instant::now() >= deadline {
                 let state: Vec<(u64, u64, usize)> = nets
                     .iter()
-                    .map(|n| (n.next_round(), n.with_node(|g| g.dag().floor()), n.with_node(|g| g.dag().len())))
+                    .map(|n| {
+                        (
+                            n.next_round(),
+                            n.with_node(|g| g.dag().floor()),
+                            n.with_node(|g| g.dag().len()),
+                        )
+                    })
                     .collect();
                 panic!("rounds stalled before {target}: (next_round, floor, held) per node = {state:?}");
             }
@@ -914,27 +1083,40 @@ mod tests {
     async fn a_cold_restart_of_every_validator_keeps_the_dag() {
         let kps = keys(4);
         let set = set_of(&kps);
-        let dirs: Vec<std::path::PathBuf> = (0..4).map(|i| scratch_dir(&format!("cold-{i}"))).collect();
+        let dirs: Vec<std::path::PathBuf> =
+            (0..4).map(|i| scratch_dir(&format!("cold-{i}"))).collect();
 
         let nets = cluster_in(&dirs, &kps, &set).await;
         run_until(&nets, &dirs, 6).await;
         // every node must have stored all 6 rounds x 4 authors before it stops
         wait_for("every node stored 24 vertices", || {
-            dirs.iter().all(|d| load_vertices(&d.join(VERTEX_LOG)).unwrap().len() >= 24)
+            dirs.iter()
+                .all(|d| load_vertices(&d.join(VERTEX_LOG)).unwrap().len() >= 24)
         })
         .await;
-        let before: Vec<u64> = nets.iter().map(|n| n.with_node(|g| g.final_height())).collect();
+        let before: Vec<u64> = nets
+            .iter()
+            .map(|n| n.with_node(|g| g.final_height()))
+            .collect();
         drop(nets);
 
         let nets = cluster_in(&dirs, &kps, &set).await;
         for net in &nets {
-            assert!(net.with_node(|n| n.dag().len()) >= 24, "the DAG was not restored");
+            assert!(
+                net.with_node(|n| n.dag().len()) >= 24,
+                "the DAG was not restored"
+            );
         }
         run_until(&nets, &dirs, 9).await;
-        assert!(nets.iter().all(|n| n.with_node(|g| g.dag().evidence().is_empty())));
+        assert!(nets
+            .iter()
+            .all(|n| n.with_node(|g| g.dag().evidence().is_empty())));
         // FINAL comes back from disk, it does not start again from 0
         for (net, f) in nets.iter().zip(&before) {
-            assert!(net.with_node(|g| g.final_height()) >= *f, "FINAL went back after the restart");
+            assert!(
+                net.with_node(|g| g.final_height()) >= *f,
+                "FINAL went back after the restart"
+            );
         }
         for dir in &dirs {
             std::fs::remove_dir_all(dir).unwrap();
@@ -948,17 +1130,27 @@ mod tests {
     async fn old_rounds_are_cut_and_a_restart_resumes_from_the_snapshot() {
         let kps = keys(4);
         let set = set_of(&kps);
-        let dirs: Vec<std::path::PathBuf> = (0..4).map(|i| scratch_dir(&format!("cut-{i}"))).collect();
+        let dirs: Vec<std::path::PathBuf> =
+            (0..4).map(|i| scratch_dir(&format!("cut-{i}"))).collect();
 
         let nets = cluster_in(&dirs, &kps, &set).await;
         // the first cut needs KEEP_ROUNDS + CUT_EVERY rounds, so 70 rounds is enough
         let cut_rounds = chain_core::gossip::KEEP_ROUNDS + 20;
         run_until_within(&nets, &dirs, cut_rounds, 150).await;
-        wait_for("every node has a FINAL checkpoint", || nets.iter().all(|n| n.with_node(|g| g.final_height()) > 0)).await;
+        wait_for("every node has a FINAL checkpoint", || {
+            nets.iter().all(|n| n.with_node(|g| g.final_height()) > 0)
+        })
+        .await;
         for (net, dir) in nets.iter().zip(&dirs) {
             let held = net.with_node(|n| n.dag().len());
-            assert!(net.with_node(|n| n.dag().floor()) > 0, "old rounds were not cut");
-            assert!(held < 4 * cut_rounds as usize, "{held} vertices held after cutting");
+            assert!(
+                net.with_node(|n| n.dag().floor()) > 0,
+                "old rounds were not cut"
+            );
+            assert!(
+                held < 4 * cut_rounds as usize,
+                "{held} vertices held after cutting"
+            );
             // the log holds what memory holds, and the snapshot is on disk
             assert_eq!(load_vertices(&dir.join(VERTEX_LOG)).unwrap().len(), held);
             assert!(dir.join(SNAPSHOT_FILE).exists());
@@ -968,16 +1160,28 @@ mod tests {
 
         let nets = cluster_in(&dirs, &kps, &set).await;
         for net in &nets {
-            assert!(net.with_node(|n| n.final_height()) >= final_before, "FINAL restarted from 0");
+            assert!(
+                net.with_node(|n| n.final_height()) >= final_before,
+                "FINAL restarted from 0"
+            );
         }
         run_until_within(&nets, &dirs, cut_rounds + 10, 150).await;
         wait_for("all nodes agree on a FINAL past the restart", || {
-            let f: Vec<u64> = nets.iter().map(|n| n.with_node(|g| g.final_height())).collect();
+            let f: Vec<u64> = nets
+                .iter()
+                .map(|n| n.with_node(|g| g.final_height()))
+                .collect();
             f.iter().all(|x| *x == f[0]) && f[0] > final_before
         })
         .await;
-        let digests: Vec<Hash> = nets.iter().map(|n| n.with_node(|g| g.final_digest().unwrap())).collect();
-        assert!(digests.iter().all(|d| *d == digests[0]), "nodes disagree on the checkpoint digest");
+        let digests: Vec<Hash> = nets
+            .iter()
+            .map(|n| n.with_node(|g| g.final_digest().unwrap()))
+            .collect();
+        assert!(
+            digests.iter().all(|d| *d == digests[0]),
+            "nodes disagree on the checkpoint digest"
+        );
         for dir in &dirs {
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -992,11 +1196,20 @@ mod tests {
         let path = dir.join(VERTEX_LOG);
 
         append_line(&path, &v).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"round\":").unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"round\":")
+            .unwrap();
         assert_eq!(load_vertices(&path).unwrap(), vec![v.clone()]);
 
         // a bad line before a good one is damage, not a torn write
-        std::fs::write(&path, format!("garbage\n{}\n", serde_json::to_string(&v).unwrap())).unwrap();
+        std::fs::write(
+            &path,
+            format!("garbage\n{}\n", serde_json::to_string(&v).unwrap()),
+        )
+        .unwrap();
         assert!(load_vertices(&path).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
