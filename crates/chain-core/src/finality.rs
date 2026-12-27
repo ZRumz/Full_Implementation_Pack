@@ -50,7 +50,8 @@ pub fn chain_extend(acc: &Hash, id: &Hash) -> Hash {
 
 /// Digest of the ordered prefix: chained over the ids, so it commits to the order.
 pub fn prefix_digest(ids: &[Hash]) -> Hash {
-    ids.iter().fold(chain_start(), |acc, id| chain_extend(&acc, id))
+    ids.iter()
+        .fold(chain_start(), |acc, id| chain_extend(&acc, id))
 }
 
 /// Bytes a validator signs for a checkpoint.
@@ -110,11 +111,17 @@ pub struct Finality {
 
 impl Finality {
     pub fn new(set: ValidatorSet, me: Address) -> Self {
-        Finality { set: Some(set), me: Some(me), ..Default::default() }
+        Finality {
+            set: Some(set),
+            me: Some(me),
+            ..Default::default()
+        }
     }
 
     fn set(&self) -> &ValidatorSet {
-        self.set.as_ref().expect("Finality::new sets the validator set")
+        self.set
+            .as_ref()
+            .expect("Finality::new sets the validator set")
     }
 
     /// Certificates accepted since the last call, oldest first. Certificates restored
@@ -140,21 +147,36 @@ impl Finality {
         }
         self.signed.insert(height, digest);
         let signature = kp.sign(&checkpoint_bytes(height, &digest));
-        let vote = Vote { height, digest, signer: kp.address(), signature };
+        let vote = Vote {
+            height,
+            digest,
+            signer: kp.address(),
+            signature,
+        };
         self.mine.insert(height, vote.clone());
         Some(vote)
     }
 
     /// Returns the own vote for a height that is not certified yet, for re-sending.
     pub fn pending_own_votes(&self) -> Vec<Vote> {
-        self.mine.iter().filter(|(h, _)| !self.certs.contains_key(h)).map(|(_, v)| v.clone()).collect()
+        self.mine
+            .iter()
+            .filter(|(h, _)| !self.certs.contains_key(h))
+            .map(|(_, v)| v.clone())
+            .collect()
     }
 
     /// Records a vote. Returns the certificate if this vote completes a quorum.
     pub fn add_vote(&mut self, vote: Vote) -> Option<Cert> {
         if vote.height < self.floor
             || !self.set().contains(&vote.signer)
-            || vote.signer.verify(&checkpoint_bytes(vote.height, &vote.digest), &vote.signature).is_err()
+            || vote
+                .signer
+                .verify(
+                    &checkpoint_bytes(vote.height, &vote.digest),
+                    &vote.signature,
+                )
+                .is_err()
             || self.certs.contains_key(&vote.height)
         {
             return None;
@@ -189,7 +211,10 @@ impl Finality {
     }
 
     fn store_cert(&mut self, cert: Cert) -> bool {
-        if cert.height < self.floor || self.certs.contains_key(&cert.height) || !cert.verify(self.set()) {
+        if cert.height < self.floor
+            || self.certs.contains_key(&cert.height)
+            || !cert.verify(self.set())
+        {
             return false;
         }
         self.certs.insert(cert.height, cert);
@@ -220,7 +245,9 @@ mod tests {
     use super::*;
 
     fn keys(n: usize) -> Vec<Keypair> {
-        (0..n).map(|i| Keypair::insecure_from_label(&format!("v{i}"))).collect()
+        (0..n)
+            .map(|i| Keypair::insecure_from_label(&format!("v{i}")))
+            .collect()
     }
 
     fn set_of(kps: &[Keypair]) -> ValidatorSet {
@@ -251,9 +278,18 @@ mod tests {
         let d1 = Hash::digest(b"one");
         let d2 = Hash::digest(b"two");
         assert!(fin.sign(&kps[0], 8, d1).is_some());
-        assert!(fin.sign(&kps[0], 8, d2).is_none(), "no second digest at the same height");
-        assert!(fin.sign(&kps[0], 8, d1).is_none(), "and no repeat of the first");
-        assert!(fin.sign(&kps[0], 12, d2).is_some(), "other heights are free");
+        assert!(
+            fin.sign(&kps[0], 8, d2).is_none(),
+            "no second digest at the same height"
+        );
+        assert!(
+            fin.sign(&kps[0], 8, d1).is_none(),
+            "and no repeat of the first"
+        );
+        assert!(
+            fin.sign(&kps[0], 12, d2).is_some(),
+            "other heights are free"
+        );
     }
 
     #[test]
@@ -291,13 +327,26 @@ mod tests {
         let d = Hash::digest(b"d");
         let msg = checkpoint_bytes(4, &d);
         let s = |k: &Keypair| (k.address(), k.sign(&msg));
-        assert!(Cert { height: 4, digest: d, signers: vec![s(&kps[0]), s(&kps[1]), s(&kps[2])] }.verify(&set));
-        assert!(!Cert { height: 4, digest: d, signers: vec![s(&kps[0]), s(&kps[0]), s(&kps[2])] }.verify(&set));
+        assert!(Cert {
+            height: 4,
+            digest: d,
+            signers: vec![s(&kps[0]), s(&kps[1]), s(&kps[2])]
+        }
+        .verify(&set));
+        assert!(!Cert {
+            height: 4,
+            digest: d,
+            signers: vec![s(&kps[0]), s(&kps[0]), s(&kps[2])]
+        }
+        .verify(&set));
         let wrong_height = Cert {
             height: 8,
             digest: d,
             signers: vec![s(&kps[0]), s(&kps[1]), s(&kps[2])],
         };
-        assert!(!wrong_height.verify(&set), "a signature for height 4 does not stand for height 8");
+        assert!(
+            !wrong_height.verify(&set),
+            "a signature for height 4 does not stand for height 8"
+        );
     }
 }

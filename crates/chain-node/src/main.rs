@@ -107,8 +107,20 @@ async fn main() -> anyhow::Result<()> {
     let node = Node::start(cfg).await?;
 
     let dag = if args.dag {
-        let key = args.key.as_deref().context("--dag needs --key: only validators take part in DAG gossip")?;
-        Some(start_dag(args.dag_listen, &args.dag_peers, key, validators, data_dir.as_deref()).await?)
+        let key = args
+            .key
+            .as_deref()
+            .context("--dag needs --key: only validators take part in DAG gossip")?;
+        Some(
+            start_dag(
+                args.dag_listen,
+                &args.dag_peers,
+                key,
+                validators,
+                data_dir.as_deref(),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -180,7 +192,9 @@ async fn start_dag(
         }
     };
     for spec in peers {
-        let (label, hostport) = spec.split_once('=').context("--dag-peer must be LABEL=HOST:PORT")?;
+        let (label, hostport) = spec
+            .split_once('=')
+            .context("--dag-peer must be LABEL=HOST:PORT")?;
         let addr = tokio::net::lookup_host(hostport)
             .await
             .with_context(|| format!("resolving {hostport}"))?
