@@ -254,6 +254,12 @@ Total supply does not change (a test asserts this).
   is **enacted** in that same block, in proposal-id order. The validator set
   used for counting is the one from before the block, so one enactment does
   not change the threshold of another in the same block.
+- **Fixed limits (`GovRules`, in genesis).** Every enactment is checked before it
+  applies: the fee floor stays within `[min, max]`; one change may not exceed the
+  factor `max_fee_step_factor`; a removal may not leave fewer than
+  `min_validators` validators; additions must be in `validator_allowlist`. A
+  breach is recorded as a failure (`enacted: false`). The limits are part of the
+  genesis commitment, so changing them means a new chain.
 - **Failure is recorded, not fatal.** If an enactment fails (for example,
   removing the last validator), the block stays valid and a `GovEvent` with
   `enacted: false` and the error is stored. Every outcome is kept as a
@@ -572,7 +578,10 @@ gave. Adding a new action type means adding a matching `Policy` rule and a
 | Unknown action type | — | always rejected |
 
 The `Policy` is this operator's own limit. The chain enforces its own rules
-on top (a strict majority; the set can never become empty).
+on top, fixed in genesis (`GovRules`, section 3.7): a strict majority; the fee
+floor range and step; a minimum validator count; an allowlist for additions.
+An enactment that breaks a chain rule is recorded as `enacted: false` with the
+reason. The removal rate limit exists only in `Policy`.
 
 ### 6.5 Adapters
 
@@ -694,6 +703,7 @@ sequenceDiagram
 | | `fee_floor` | 1 |
 | | `timestamp_ms` | 0 |
 | Governance | `votes_needed(n)` | `n/2 + 1` |
+| | `GovRules` (defaults) | fee 1–1 000, step ×2, at least 3 validators, empty allowlist |
 | | `MAX_VOTE_TTL` | 1,000 blocks |
 | | `MAX_BLOCK_VOTES` | 64 |
 | | `MAX_GOV_EVENTS` | 32 |
@@ -744,7 +754,7 @@ CI (`.github/workflows/ci.yml`), run on every pull request and every push to `ma
 | Finality | Longest chain with slots; blocks can be reverted by a longer branch. | A BFT layer (for example Tendermint or HotStuff style) or a finality gadget over the slot chain. |
 | Network security | Plain, unauthenticated TCP. | Encrypted, authenticated transport (for example Noise), peer scoring and banning, peer discovery, equivocation detection and evidence. |
 | Storage | Canonical blocks as one JSON file per height with `--data-dir`; state is rebuilt by replaying them. One full state per block in memory. | A real store (for example RocksDB or sled) with state snapshots; prune old side branches and states. |
-| Governance | Three action kinds; simple majority. | More parameters (block size, slot length at an epoch boundary), different thresholds per action. |
+| Governance | Three action kinds; strict majority; fixed limits in genesis. | An on-chain removal rate limit (per block); more parameters (block size, slot length at an epoch boundary), different thresholds per action. |
 | Agent evaluation | One simulation scenario. | Run the simulation across many seeds and fault scenarios to score combinations of agents and `Policy`. |
 | Operator console | Read-only, no login, published on `127.0.0.1` only. `sso.py` trusts the user header only from listed proxies and takes roles from an explicit file; no proxy or IdP is set up yet. | SSO and roles in front of the read API; the ActionToken signing path (ARCH-BASELINE-002 sections 6.2, 6.3). |
 

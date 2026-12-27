@@ -8,9 +8,9 @@ use crate::consensus::ValidatorSet;
 use crate::crypto::{Address, Hash, Keypair};
 use crate::error::{ChainError, Result};
 use crate::governance::{
-    check_vote, votes_needed, GovAction, GovEvent, GovVote, Governance, MAX_BLOCK_VOTES,
+    check_vote, votes_needed, GovAction, GovEvent, GovRules, GovVote, Governance, MAX_BLOCK_VOTES,
 };
-use crate::mempool::Mempool;
+use crate::mempool::{Mempool, MAX_NONCE_AHEAD};
 use crate::state::Ledger;
 use crate::tx::Transaction;
 
@@ -25,6 +25,8 @@ pub struct GenesisConfig {
     pub max_block_txs: usize,
     pub mempool_size: usize,
     pub fee_floor: u64,
+    /// Limits every governance enactment must respect.
+    pub gov_rules: GovRules,
 }
 
 impl GenesisConfig {
@@ -37,6 +39,7 @@ impl GenesisConfig {
             max_block_txs: 500,
             mempool_size: 10_000,
             fee_floor: 1,
+            gov_rules: GovRules::default(),
         }
     }
 
@@ -45,6 +48,8 @@ impl GenesisConfig {
     pub fn commitment(&self) -> Hash {
         let mut canonical = self.clone();
         canonical.allocations.sort();
+        canonical.gov_rules.validator_allowlist.sort();
+        canonical.gov_rules.validator_allowlist.dedup();
         let json = serde_json::to_vec(&canonical).expect("genesis config serializes");
         let mut bytes = b"agentnet/genesis/v2".to_vec();
         bytes.extend_from_slice(&json);
@@ -136,6 +141,7 @@ pub struct Chain {
     mempool: Mempool,
     slot_ms: u64,
     max_block_txs: usize,
+    rules: GovRules,
 }
 
 impl std::fmt::Debug for Chain {
@@ -153,6 +159,10 @@ impl Chain {
         if cfg.slot_ms == 0 {
             return Err(ChainError::ZeroSlot);
         }
+        cfg.gov_rules.validate()?;
+        cfg.gov_rules.validator_allowlist.sort();
+        cfg.gov_rules.validator_allowlist.dedup();
+        let rules = cfg.gov_rules.clone();
         cfg.allocations.sort();
         let commitment = cfg.commitment();
         let validators = ValidatorSet::new(cfg.validators)?;
@@ -199,6 +209,7 @@ impl Chain {
             mempool: Mempool::new(cfg.mempool_size),
             slot_ms: cfg.slot_ms,
             max_block_txs: cfg.max_block_txs,
+            rules,
         })
     }
 
@@ -258,8 +269,27 @@ impl Chain {
         self.validators().proposer_for(slot)
     }
 
+    /// Admit a transaction to the pool. Refuses a nonce that is already used
+    /// and one too far ahead to apply soon; signature, fee and pool limits are
+    /// checked by the mempool.
     pub fn submit_transaction(&mut self, tx: Transaction) -> Result<Hash> {
-        let floor = self.state().fee_floor;
+        let (expected, floor) = {
+            let s = self.state();
+            (s.ledger.account(&tx.from).nonce, s.fee_floor)
+        };
+        if tx.nonce < expected {
+            return Err(ChainError::BadNonce {
+                expected,
+                got: tx.nonce,
+            });
+        }
+        if tx.nonce - expected >= MAX_NONCE_AHEAD {
+            return Err(ChainError::NonceTooFar {
+                expected,
+                got: tx.nonce,
+                max_ahead: MAX_NONCE_AHEAD,
+            });
+        }
         self.mempool.insert(tx, floor)
     }
 
@@ -414,7 +444,7 @@ impl Chain {
         s.governance
             .record_votes(&block.votes, &pstate.validators, h.height)?;
         s.governance
-            .enact(h.height, &mut s.validators, &mut s.fee_floor);
+            .enact(h.height, &mut s.validators, &mut s.fee_floor, &self.rules);
         let current = s.validators.clone();
         s.missed_in_a_row.retain(|v, _| current.contains(v));
         Ok(s)
@@ -805,7 +835,7 @@ mod tests {
     #[test]
     fn minority_vote_stays_pending_and_fee_floor_follows_governance() {
         let mut n = net();
-        let act = GovAction::SetFeeFloor { floor: 50 };
+        let act = GovAction::SetFeeFloor { floor: 2 };
         n.chain
             .submit_vote(GovVote::new_signed(&n.vals[0], act.clone(), 20))
             .unwrap();
@@ -819,7 +849,7 @@ mod tests {
             .submit_vote(GovVote::new_signed(&n.vals[1], act, 20))
             .unwrap();
         n.produce(2);
-        assert_eq!(n.chain.metrics().fee_floor, 50);
+        assert_eq!(n.chain.metrics().fee_floor, 2);
         assert!(matches!(
             n.chain
                 .submit_transaction(Transaction::new_signed(&n.alice, n.bob, 1, 1, 0)),
@@ -933,5 +963,195 @@ mod tests {
         assert!(json.contains(r#""total_supply":"1000""#));
         assert!(json.contains(r#""kind":"set_fee_floor""#));
         assert_eq!(serde_json::from_str::<ChainMetrics>(&json).unwrap(), m);
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::mempool::MAX_TXS_PER_SENDER;
+
+    fn setup() -> (Chain, Keypair, Keypair, Address) {
+        let v = Keypair::insecure_from_label("adm-v");
+        let alice = Keypair::insecure_from_label("adm-alice");
+        let bob = Keypair::insecure_from_label("adm-bob").address();
+        let cfg = GenesisConfig::new(vec![v.address()], vec![(alice.address(), 1_000_000)]);
+        (Chain::new(cfg).unwrap(), v, alice, bob)
+    }
+
+    #[test]
+    fn stale_nonce_is_refused() {
+        let (mut chain, v, alice, bob) = setup();
+        chain
+            .submit_transaction(Transaction::new_signed(&alice, bob, 1, 1, 0))
+            .unwrap();
+        chain.produce_block(&v, 1_000).unwrap(); // alice's nonce is now 1
+        let old = Transaction::new_signed(&alice, bob, 2, 1, 0);
+        assert_eq!(
+            chain.submit_transaction(old),
+            Err(ChainError::BadNonce {
+                expected: 1,
+                got: 0
+            })
+        );
+    }
+
+    #[test]
+    fn nonce_too_far_ahead_is_refused() {
+        let (mut chain, _v, alice, bob) = setup();
+        let far = Transaction::new_signed(&alice, bob, 1, 1, MAX_NONCE_AHEAD);
+        assert!(matches!(
+            chain.submit_transaction(far),
+            Err(ChainError::NonceTooFar { .. })
+        ));
+        let edge = Transaction::new_signed(&alice, bob, 1, 1, MAX_NONCE_AHEAD - 1);
+        assert!(chain.submit_transaction(edge).is_ok());
+    }
+
+    #[test]
+    fn one_sender_cannot_fill_the_pool() {
+        let (mut chain, _v, alice, bob) = setup();
+        for n in 0..MAX_TXS_PER_SENDER as u64 {
+            chain
+                .submit_transaction(Transaction::new_signed(&alice, bob, 1, 1, n))
+                .unwrap();
+        }
+        let extra = Transaction::new_signed(&alice, bob, 1, 1, MAX_TXS_PER_SENDER as u64);
+        assert_eq!(
+            chain.submit_transaction(extra),
+            Err(ChainError::SenderQueueFull {
+                max: MAX_TXS_PER_SENDER
+            })
+        );
+    }
+
+    #[test]
+    fn included_transactions_free_the_sender_quota() {
+        let (mut chain, v, alice, bob) = setup();
+        let n = MAX_TXS_PER_SENDER as u64;
+        for i in 0..n {
+            chain
+                .submit_transaction(Transaction::new_signed(&alice, bob, 1, 1, i))
+                .unwrap();
+        }
+        chain.produce_block(&v, 1_000).unwrap(); // all of them are included
+        assert!(chain.mempool().is_empty());
+        chain
+            .submit_transaction(Transaction::new_signed(&alice, bob, 1, 1, n))
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod gov_rule_tests {
+    use super::*;
+    use crate::governance::GovRules;
+
+    fn chain_with(n: usize, rules: GovRules) -> (Chain, Vec<Keypair>) {
+        let vals: Vec<Keypair> = (0..n)
+            .map(|i| Keypair::insecure_from_label(&format!("rule-v{i}")))
+            .collect();
+        let mut cfg = GenesisConfig::new(vals.iter().map(|k| k.address()).collect(), vec![]);
+        cfg.gov_rules = rules;
+        (Chain::new(cfg).unwrap(), vals)
+    }
+
+    /// Have a strict majority vote for `action`, then produce the next block,
+    /// which enacts it (or records why it could not be).
+    fn enact(chain: &mut Chain, vals: &[Keypair], action: GovAction) -> GovEvent {
+        let live_until = chain.height() + 100;
+        let needed = vals.len() / 2 + 1;
+        for v in &vals[..needed] {
+            chain
+                .submit_vote(GovVote::new_signed(v, action.clone(), live_until))
+                .unwrap();
+        }
+        let slot = chain.tip().header.slot + 1;
+        let owner = chain.slot_owner(slot);
+        let kp = vals.iter().find(|k| k.address() == owner).unwrap();
+        chain.produce_block(kp, slot * 1_000).unwrap();
+        chain.metrics().governance_events.last().unwrap().clone()
+    }
+
+    #[test]
+    fn fee_floor_must_stay_in_range_and_step() {
+        let (mut chain, vals) = chain_with(3, GovRules::default());
+        let e = enact(&mut chain, &vals, GovAction::SetFeeFloor { floor: 5_000 });
+        assert!(!e.enacted, "above the maximum");
+        assert_eq!(chain.state().fee_floor, 1);
+        // 1 -> 4 is a x4 step, more than the x2 allowed
+        let e = enact(&mut chain, &vals, GovAction::SetFeeFloor { floor: 4 });
+        assert!(!e.enacted, "step too large");
+        assert_eq!(chain.state().fee_floor, 1);
+        let e = enact(&mut chain, &vals, GovAction::SetFeeFloor { floor: 2 });
+        assert!(e.enacted);
+        assert_eq!(chain.state().fee_floor, 2);
+    }
+
+    #[test]
+    fn additions_need_the_allowlist() {
+        let newcomer = Keypair::insecure_from_label("rule-newcomer").address();
+        let (mut chain, vals) = chain_with(3, GovRules::default());
+        let e = enact(
+            &mut chain,
+            &vals,
+            GovAction::AddValidator { address: newcomer },
+        );
+        assert!(!e.enacted);
+        assert!(!chain.validators().contains(&newcomer));
+
+        let rules = GovRules {
+            validator_allowlist: vec![newcomer],
+            ..GovRules::default()
+        };
+        let (mut chain, vals) = chain_with(3, rules);
+        let e = enact(
+            &mut chain,
+            &vals,
+            GovAction::AddValidator { address: newcomer },
+        );
+        assert!(e.enacted);
+        assert!(chain.validators().contains(&newcomer));
+    }
+
+    #[test]
+    fn removals_cannot_go_below_the_minimum() {
+        let (mut chain, vals) = chain_with(3, GovRules::default());
+        let e = enact(
+            &mut chain,
+            &vals,
+            GovAction::RemoveValidator {
+                address: vals[2].address(),
+            },
+        );
+        assert!(!e.enacted, "3 -> 2 is below min_validators = 3");
+        assert_eq!(chain.validators().len(), 3);
+    }
+
+    #[test]
+    fn a_rule_refusal_does_not_stop_the_block() {
+        let (mut chain, vals) = chain_with(3, GovRules::default());
+        enact(&mut chain, &vals, GovAction::SetFeeFloor { floor: 5_000 });
+        assert_eq!(chain.height(), 1, "the block itself was accepted");
+    }
+
+    #[test]
+    fn invalid_rules_stop_genesis() {
+        let v = Keypair::insecure_from_label("rule-bad").address();
+        let mut cfg = GenesisConfig::new(vec![v], vec![]);
+        cfg.gov_rules.min_fee_floor = 0;
+        assert!(matches!(
+            Chain::new(cfg),
+            Err(ChainError::InvalidGenesis(_))
+        ));
+    }
+
+    #[test]
+    fn rules_are_part_of_the_genesis_commitment() {
+        let v = Keypair::insecure_from_label("rule-c").address();
+        let a = GenesisConfig::new(vec![v], vec![]);
+        let mut b = a.clone();
+        b.gov_rules.max_fee_floor = 2_000;
+        assert_ne!(a.commitment(), b.commitment());
     }
 }

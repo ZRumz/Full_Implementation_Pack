@@ -99,6 +99,7 @@ impl PyChain {
             max_block_txs,
             mempool_size,
             fee_floor,
+            gov_rules: core::GovRules::default(),
         };
         core::Chain::new(cfg).map(PyChain).map_err(err)
     }

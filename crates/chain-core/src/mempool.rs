@@ -11,11 +11,20 @@ use crate::tx::Transaction;
 /// of transactions cannot crowd out governance.
 pub const MAX_PENDING_VOTES: usize = 4_096;
 
+/// Most pending transactions one sender may have in the pool. Without a cap,
+/// one account could fill the whole pool and shut out everyone else.
+pub const MAX_TXS_PER_SENDER: usize = 32;
+
+/// How far ahead of the account's nonce a pending transaction may be. Nonces
+/// further ahead cannot apply for a long time, so they are refused at the door.
+pub const MAX_NONCE_AHEAD: u64 = 64;
+
 /// Pending transactions and governance votes. The fee floor is part of
 /// chain state (governance changes it), so it is passed in on admission.
 #[derive(Clone, Debug)]
 pub struct Mempool {
     txs: HashMap<Hash, Transaction>,
+    per_sender: HashMap<Address, usize>,
     votes: HashMap<Hash, GovVote>,
     max_size: usize,
 }
@@ -24,6 +33,7 @@ impl Mempool {
     pub fn new(max_size: usize) -> Self {
         Mempool {
             txs: HashMap::new(),
+            per_sender: HashMap::new(),
             votes: HashMap::new(),
             max_size,
         }
@@ -63,12 +73,26 @@ impl Mempool {
         if self.txs.len() >= self.max_size {
             return Err(ChainError::MempoolFull);
         }
+        let from = tx.from;
+        if self.per_sender.get(&from).copied().unwrap_or(0) >= MAX_TXS_PER_SENDER {
+            return Err(ChainError::SenderQueueFull {
+                max: MAX_TXS_PER_SENDER,
+            });
+        }
         self.txs.insert(id, tx);
+        *self.per_sender.entry(from).or_default() += 1;
         Ok(id)
     }
 
     pub fn remove(&mut self, id: &Hash) -> Option<Transaction> {
-        self.txs.remove(id)
+        let tx = self.txs.remove(id)?;
+        if let Some(n) = self.per_sender.get_mut(&tx.from) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_sender.remove(&tx.from);
+            }
+        }
+        Some(tx)
     }
 
     /// Admit a vote with a valid signature. Whether the voter is a validator

@@ -95,7 +95,10 @@ async fn three_validators_agree_and_late_node_syncs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chain_survives_an_offline_validator_and_votes_it_out() {
-    let g = genesis(3);
+    let mut g = genesis(3);
+    // The default floor is 3 validators, which would keep a dead validator in
+    // a 3-validator network for ever. This test allows the removal explicitly.
+    g.gov_rules.min_validators = 2;
     // v2 never starts
     let a = start(&g, Some(0), vec![]).await;
     let b = start(&g, Some(1), vec![a.local_addr()]).await;

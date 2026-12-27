@@ -22,7 +22,7 @@ pub use chain::{Chain, ChainMetrics, ChainState, GenesisConfig, ImportOutcome, P
 pub use consensus::ValidatorSet;
 pub use crypto::{Address, Hash, Keypair};
 pub use error::{ChainError, Result};
-pub use governance::{GovAction, GovEvent, GovVote};
+pub use governance::{GovAction, GovEvent, GovRules, GovVote};
 pub use mempool::Mempool;
 pub use state::Ledger;
 pub use tx::Transaction;

@@ -255,6 +255,12 @@ cộng `amount`; **phí được trả cho người đề xuất khối**. Tổn
   **thi hành** ngay trong khối đó, theo thứ tự id đề xuất. Tập validator dùng
   để đếm là tập trước khối, nên việc thi hành này không làm đổi ngưỡng của
   việc thi hành khác trong cùng khối.
+- **Giới hạn cố định (`GovRules`, trong genesis).** Mỗi thi hành được kiểm tra
+  trước khi áp dụng: phí trong khoảng `[min, max]`; mỗi lần đổi phí không vượt
+  hệ số `max_fee_step_factor`; xóa không được để số validator dưới
+  `min_validators`; chỉ thêm địa chỉ trong `validator_allowlist`. Vi phạm được
+  ghi như một thất bại (`enacted: false`). Các giới hạn là một phần của
+  genesis commitment, nên đổi chúng là đổi chuỗi.
 - **Thất bại được ghi lại, không làm hỏng khối.** Nếu thi hành thất bại (ví
   dụ, xóa validator cuối cùng), khối vẫn hợp lệ và một `GovEvent` với
   `enacted: false` cùng lỗi được lưu lại. Mọi kết quả được giữ dưới dạng
@@ -563,8 +569,11 @@ khác nhau. Thêm kiểu hành động mới nghĩa là thêm luật tương ứ
 | Chỉ thêm validator trong danh sách cho phép | `validator_allowlist` | rỗng (không cho thêm) |
 | Kiểu hành động không biết | — | luôn từ chối |
 
-`Policy` là giới hạn riêng của nhà vận hành này. Chuỗi còn áp luật riêng của
-nó ở trên (đa số tuyệt đối; tập validator không bao giờ rỗng).
+`Policy` là giới hạn riêng của nhà vận hành này. Chuỗi áp luật riêng của nó
+ở trên, và các luật đó nằm trong genesis (`GovRules`, xem mục 3.7): đa số
+tuyệt đối; khoảng phí; bước đổi phí; số validator tối thiểu; allowlist cho
+việc thêm validator. Một thi hành vi phạm luật chuỗi được ghi là `enacted:
+false` với lý do. Phần giới hạn tần suất xóa chỉ có trong `Policy`.
 
 ### 6.5 Adapter
 
@@ -685,6 +694,7 @@ sequenceDiagram
 | | `fee_floor` | 1 |
 | | `timestamp_ms` | 0 |
 | Quản trị | `votes_needed(n)` | `n/2 + 1` |
+| | `GovRules` (mặc định) | phí 1–1 000, bước ×2, tối thiểu 3 validator, allowlist rỗng |
 | | `MAX_VOTE_TTL` | 1 000 khối |
 | | `MAX_BLOCK_VOTES` | 64 |
 | | `MAX_GOV_EVENTS` | 32 |
@@ -735,7 +745,7 @@ CI (`.github/workflows/ci.yml`), chạy trên mọi pull request và mọi push 
 | Tính chung cuộc | Chuỗi dài nhất theo slot; khối có thể bị nhánh dài hơn thay thế. | Một lớp BFT (ví dụ kiểu Tendermint hay HotStuff) hoặc cơ chế chung cuộc phủ lên chuỗi slot. |
 | Bảo mật mạng | TCP trần, không xác thực. | Truyền tải mã hóa và xác thực (ví dụ Noise), chấm điểm và cấm peer, khám phá peer, phát hiện và lưu bằng chứng equivocation. |
 | Lưu trữ | Khối chính tắc lưu thành một tệp JSON mỗi độ cao với `--data-dir`; trạng thái dựng lại bằng cách nhập lại các khối. Trong bộ nhớ, mỗi khối một trạng thái đầy đủ. | Kho lưu trữ thật (ví dụ RocksDB hoặc sled) với ảnh chụp trạng thái; cắt tỉa nhánh phụ và trạng thái cũ. |
-| Quản trị | Ba loại hành động; đa số đơn giản. | Thêm tham số (kích thước khối, độ dài slot ở ranh giới epoch), ngưỡng khác nhau cho từng hành động. |
+| Quản trị | Ba loại hành động; đa số tuyệt đối; giới hạn cố định trong genesis. | Giới hạn tần suất xóa on-chain (theo khối); thêm tham số (kích thước khối, độ dài slot ở ranh giới epoch), ngưỡng khác nhau cho từng hành động. |
 | Đánh giá tác tử | Một kịch bản mô phỏng. | Chạy mô phỏng trên nhiều seed và kịch bản lỗi để chấm điểm các tổ hợp tác tử và `Policy`. |
 | Bảng vận hành | Chỉ đọc, không đăng nhập, chỉ mở trên `127.0.0.1`. Đã có `sso.py`: tin header người dùng chỉ từ proxy khai báo, vai trò lấy từ file tường minh; chưa có proxy và IdP. | SSO và vai trò trước read API; đường ký ActionToken (ARCH-BASELINE-002 mục 6.2, 6.3). |
 

@@ -21,6 +21,102 @@ pub const MAX_BLOCK_VOTES: usize = 64;
 /// Governance outcomes kept in state for agents and auditors to read.
 pub const MAX_GOV_EVENTS: usize = 32;
 
+/// Limits on governance, fixed at genesis. Every enactment is checked
+/// against them, so a majority cannot move the chain outside them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovRules {
+    pub min_fee_floor: u64,
+    pub max_fee_floor: u64,
+    /// One change may at most multiply or divide the fee floor by this.
+    pub max_fee_step_factor: u64,
+    /// A removal may not leave fewer validators than this.
+    pub min_validators: usize,
+    /// Only these addresses may be added. Empty means no additions at all.
+    pub validator_allowlist: Vec<Address>,
+}
+
+impl Default for GovRules {
+    fn default() -> Self {
+        GovRules {
+            min_fee_floor: 1,
+            max_fee_floor: 1_000,
+            max_fee_step_factor: 2,
+            min_validators: 3,
+            validator_allowlist: Vec::new(),
+        }
+    }
+}
+
+impl GovRules {
+    /// Reject rules that could never be satisfied, so a bad genesis fails at
+    /// startup instead of silently blocking every change.
+    pub fn validate(&self) -> Result<()> {
+        if self.min_fee_floor == 0 || self.min_fee_floor > self.max_fee_floor {
+            return Err(ChainError::InvalidGenesis(
+                "fee floor range must be non-empty and start above zero".into(),
+            ));
+        }
+        if self.max_fee_step_factor == 0 {
+            return Err(ChainError::InvalidGenesis(
+                "fee step factor must be at least 1".into(),
+            ));
+        }
+        if self.min_validators == 0 {
+            return Err(ChainError::InvalidGenesis(
+                "min_validators must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `action` may be enacted now, given the validator set and fee
+    /// floor in force.
+    fn check(&self, action: &GovAction, validators: &ValidatorSet, fee_floor: u64) -> Result<()> {
+        match action {
+            GovAction::SetFeeFloor { floor } => {
+                if *floor < self.min_fee_floor || *floor > self.max_fee_floor {
+                    return Err(ChainError::GovRuleViolated(format!(
+                        "fee floor {floor} is outside [{}, {}]",
+                        self.min_fee_floor, self.max_fee_floor
+                    )));
+                }
+                // Same rule as the Python policy: compare against at least 1.
+                let cur = u128::from(fee_floor.max(1));
+                let new = u128::from(*floor);
+                let f = u128::from(self.max_fee_step_factor);
+                if new > cur * f || cur > new * f {
+                    return Err(ChainError::GovRuleViolated(format!(
+                        "fee floor step from {fee_floor} to {floor} is more than x{}",
+                        self.max_fee_step_factor
+                    )));
+                }
+                Ok(())
+            }
+            GovAction::AddValidator { address } => {
+                if self.validator_allowlist.contains(address) {
+                    Ok(())
+                } else {
+                    Err(ChainError::GovRuleViolated(format!(
+                        "{} is not on the validator allowlist",
+                        address.to_hex()
+                    )))
+                }
+            }
+            GovAction::RemoveValidator { address } => {
+                if validators.contains(address)
+                    && validators.len().saturating_sub(1) < self.min_validators
+                {
+                    return Err(ChainError::GovRuleViolated(format!(
+                        "removing a validator would leave fewer than {}",
+                        self.min_validators
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GovAction {
@@ -204,7 +300,13 @@ impl Governance {
     /// the validators in force for this block, then drop expired votes and
     /// votes from validators no longer in the set. Proposals are handled in
     /// id order, so every node reaches the same result.
-    pub fn enact(&mut self, height: u64, validators: &mut ValidatorSet, fee_floor: &mut u64) {
+    pub fn enact(
+        &mut self,
+        height: u64,
+        validators: &mut ValidatorSet,
+        fee_floor: &mut u64,
+        rules: &GovRules,
+    ) {
         let snapshot = validators.clone();
         let needed = votes_needed(snapshot.len());
         let ready: Vec<Hash> = self
@@ -216,14 +318,16 @@ impl Governance {
         for id in ready {
             let p = self.pending.remove(&id).expect("ready proposal exists");
             let voters = live_voters(&p, &snapshot, height);
-            let result = match &p.action {
-                GovAction::SetFeeFloor { floor } => {
-                    *fee_floor = *floor;
-                    Ok(())
-                }
-                GovAction::AddValidator { address } => validators.add(*address),
-                GovAction::RemoveValidator { address } => validators.remove(address),
-            };
+            let result = rules
+                .check(&p.action, validators, *fee_floor)
+                .and_then(|()| match &p.action {
+                    GovAction::SetFeeFloor { floor } => {
+                        *fee_floor = *floor;
+                        Ok(())
+                    }
+                    GovAction::AddValidator { address } => validators.add(*address),
+                    GovAction::RemoveValidator { address } => validators.remove(address),
+                });
             self.events.push(GovEvent {
                 height,
                 action: p.action,
@@ -272,18 +376,18 @@ mod tests {
         let mut vals = set(&k);
         let mut floor = 1;
         let mut g = Governance::default();
-        let act = GovAction::SetFeeFloor { floor: 7 };
+        let act = GovAction::SetFeeFloor { floor: 2 };
         let votes: Vec<_> = k[..2]
             .iter()
             .map(|kp| GovVote::new_signed(kp, act.clone(), 10))
             .collect();
         g.record_votes(&votes, &vals, 1).unwrap();
-        g.enact(1, &mut vals, &mut floor);
+        g.enact(1, &mut vals, &mut floor, &GovRules::default());
         assert_eq!(floor, 1, "2 of 5 is not a majority");
         g.record_votes(&[GovVote::new_signed(&k[2], act.clone(), 10)], &vals, 2)
             .unwrap();
-        g.enact(2, &mut vals, &mut floor);
-        assert_eq!(floor, 7);
+        g.enact(2, &mut vals, &mut floor, &GovRules::default());
+        assert_eq!(floor, 2);
         assert_eq!(g.events().len(), 1);
         assert!(g.events()[0].enacted);
         assert_eq!(g.pending().count(), 0);
@@ -316,13 +420,13 @@ mod tests {
         let act = GovAction::SetFeeFloor { floor: 9 };
         g.record_votes(&[GovVote::new_signed(&k[0], act.clone(), 3)], &vals, 1)
             .unwrap();
-        g.enact(1, &mut vals, &mut floor);
-        g.enact(2, &mut vals, &mut floor);
-        g.enact(3, &mut vals, &mut floor);
+        g.enact(1, &mut vals, &mut floor, &GovRules::default());
+        g.enact(2, &mut vals, &mut floor, &GovRules::default());
+        g.enact(3, &mut vals, &mut floor, &GovRules::default());
         // the vote expired after block 3
         g.record_votes(&[GovVote::new_signed(&k[1], act, 10)], &vals, 4)
             .unwrap();
-        g.enact(4, &mut vals, &mut floor);
+        g.enact(4, &mut vals, &mut floor, &GovRules::default());
         assert_eq!(floor, 1);
     }
 
@@ -373,11 +477,11 @@ mod tests {
         };
         g.record_votes(&[GovVote::new_signed(&k[0], act, 5)], &vals, 1)
             .unwrap();
-        g.enact(1, &mut vals, &mut floor);
+        g.enact(1, &mut vals, &mut floor, &GovRules::default());
         assert_eq!(vals.len(), 1);
         let ev = &g.events()[0];
         assert!(!ev.enacted);
-        assert!(ev.error.as_deref().unwrap().contains("must not be empty"));
+        assert!(ev.error.is_some(), "the refusal is recorded, not dropped");
     }
 
     #[test]

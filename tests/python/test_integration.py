@@ -78,19 +78,19 @@ def test_fork_choice_reorgs_to_the_longer_branch():
 def test_votes_from_a_majority_enact_on_chain():
     chain, by, *_ = _setup()
     keys = list(by.values())
-    action = json.dumps({"kind": "set_fee_floor", "floor": 9})
+    action = json.dumps({"kind": "set_fee_floor", "floor": 2})
     chain.cast_vote(keys[0], action, 10)
     _produce(chain, by, 1)
     m = ChainMetrics.from_json(chain.metrics_json())
     assert m.fee_floor == 1
     (p,) = m.pending_proposals
-    assert p.action == SetFeeFloor(9) and p.votes_needed == 2 and len(p.voters) == 1
+    assert p.action == SetFeeFloor(2) and p.votes_needed == 2 and len(p.voters) == 1
     chain.submit_vote(_chain.sign_vote(keys[1], action, 10))
     _produce(chain, by, 2)
     m = ChainMetrics.from_json(chain.metrics_json())
-    assert m.fee_floor == 9
+    assert m.fee_floor == 2
     (ev,) = m.governance_events
-    assert ev.enacted and ev.action == SetFeeFloor(9) and ev.height == 2
+    assert ev.enacted and ev.action == SetFeeFloor(2) and ev.height == 2
 
 
 def test_voting_adapter_casts_each_vote_once():

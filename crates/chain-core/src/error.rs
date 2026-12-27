@@ -20,6 +20,14 @@ pub enum ChainError {
     DuplicateTransaction,
     #[error("mempool is full")]
     MempoolFull,
+    #[error("sender already has {max} pending transactions")]
+    SenderQueueFull { max: usize },
+    #[error("nonce {got} is more than {max_ahead} ahead of the account nonce {expected}")]
+    NonceTooFar {
+        expected: u64,
+        got: u64,
+        max_ahead: u64,
+    },
     #[error("fee {fee} is below the floor {floor}")]
     FeeTooLow { fee: u64, floor: u64 },
     #[error("unexpected height: expected {expected}, got {got}")]
@@ -58,4 +66,8 @@ pub enum ChainError {
     DuplicateValidator(String),
     #[error("block holds {got} transactions, the limit is {max}")]
     BlockTooLarge { got: usize, max: usize },
+    #[error("governance rule: {0}")]
+    GovRuleViolated(String),
+    #[error("invalid genesis: {0}")]
+    InvalidGenesis(String),
 }
