@@ -16,7 +16,8 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
-    read_message, write_message, Message, NodeInfo, MAX_BLOCKS_PER_REPLY, PROTOCOL_VERSION,
+    fit_within, read_message, write_message, Message, NodeInfo, MAX_BLOCKS_PER_REPLY,
+    MAX_REPLY_BYTES, PROTOCOL_VERSION,
 };
 use crate::store::BlockStore;
 
@@ -231,13 +232,26 @@ impl Shared {
         }
     }
 
-    /// Up to `limit` canonical blocks from height `from`, capped per reply.
+    /// Up to `limit` canonical blocks from height `from`, capped per reply by
+    /// count and by bytes. A short reply does not mean the chain ends there:
+    /// the requester asks again from the last height it received.
     fn blocks_from(&self, from: u64, limit: u32) -> Vec<Block> {
         let limit = limit.min(MAX_BLOCKS_PER_REPLY) as u64;
         let chain = self.chain();
-        (from..from.saturating_add(limit))
-            .map_while(|h| chain.block(h).cloned())
-            .collect()
+        let candidates = (from..from.saturating_add(limit)).map_while(|h| chain.block(h).cloned());
+        let blocks = fit_within(candidates, MAX_REPLY_BYTES, |b| {
+            serde_json::to_vec(b).map_or(usize::MAX, |v| v.len())
+        });
+        if blocks.is_empty() {
+            if let Some(b) = chain.block(from) {
+                warn!(
+                    height = from,
+                    bytes = serde_json::to_vec(b).map_or(0, |v| v.len()),
+                    "block too large for a sync reply; peer cannot sync past it"
+                );
+            }
+        }
+        blocks
     }
 
     /// Dial `target` (`ip:port` or `host:port`) and keep the connection up.
@@ -511,7 +525,6 @@ impl Shared {
         let Some(first) = blocks.first().map(|b| b.header.height) else {
             return;
         };
-        let full_batch = blocks.len() as u32 >= MAX_BLOCKS_PER_REPLY;
         let mut last = first;
         let mut chain = self.chain();
         for (i, block) in blocks.into_iter().enumerate() {
@@ -538,7 +551,10 @@ impl Shared {
             }
         }
         drop(chain);
-        if full_batch {
+        // The reply may stop short of the peer's tip because of the count or
+        // byte cap, so keep asking while a peer has claimed a higher height.
+        // Each request starts after `last`, so this always moves forward.
+        if self.best_peer_height.load(Ordering::Relaxed) > last {
             let _ = reply.try_send(Message::GetBlocks {
                 from: last + 1,
                 limit: MAX_BLOCKS_PER_REPLY,
