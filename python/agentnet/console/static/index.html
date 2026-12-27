@@ -10,7 +10,8 @@
 --ink:light-dark(#141210,#ece8e2);--mute:light-dark(#5c5751,#a8a197);--line:light-dark(#d4cfc7,#3a342f);
 --acc:light-dark(#c8371e,#ef6a4d);--accs:light-dark(#fbe7e2,#3a211b);
 --ok:light-dark(#1d6b58,#5cc0a4);--oks:light-dark(#e1f0eb,#1c2f29);--warn:light-dark(#9a5a00,#e3a74c);--warns:light-dark(#f8ecd8,#33281a);
---mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+--acct:light-dark(#b02f18,#ef6a4d);--onacc:light-dark(#fff,#171513);--field:var(--mute)}
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
@@ -21,6 +22,7 @@ p{margin:0}
 button,input{font:inherit;color:inherit}
 button{cursor:pointer}
 :focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.top :focus-visible{outline-color:var(--bg)}
 .mono,code{font-family:var(--mono);font-size:14px}
 code{overflow-wrap:anywhere}
 .scroll{overflow-x:auto}
@@ -38,7 +40,7 @@ nav.side{border-right:1px solid var(--line);padding:16px 10px;position:sticky;to
 nav.side a{display:flex;align-items:center;gap:12px;min-height:44px;padding:0 12px;border-radius:10px;color:var(--ink);text-decoration:none;font-weight:500}
 nav.side a:hover{background:var(--soft)}
 nav.side a[aria-current=page]{background:var(--ink);color:var(--bg)}
-nav.side a .n{margin-left:auto;font-size:13px;font-weight:700;background:var(--acc);color:#fff;border-radius:99px;padding:1px 8px}
+nav.side a .n{margin-left:auto;font-size:13px;font-weight:700;background:var(--acc);color:var(--onacc);border-radius:99px;padding:1px 8px}
 nav.side a .n:empty{display:none}
 nav.side .grp{font-size:13px;color:var(--mute);padding:14px 12px 4px}
 main{padding:clamp(16px,2.4vw,32px) max(16px,2.4vw) 48px;max-width:1320px;width:100%}
@@ -59,7 +61,7 @@ section[hidden]{display:none}
 .ro .v{font-size:28px;font-weight:700;line-height:1.15;font-variant-numeric:tabular-nums}
 .ro .big .v{font-size:clamp(34px,4vw,52px)}
 .ro .d{font-size:14px;color:var(--mute)}
-.ro .bad .v{color:var(--acc)}
+.ro .bad .v{color:var(--acct)}
 svg text{font-family:system-ui,sans-serif}
 .lanes{width:100%;display:block}
 .chart{width:100%;height:120px;display:block}
@@ -70,10 +72,10 @@ svg text{font-family:system-ui,sans-serif}
 .bar .t::before,.bar .t::after{content:"";position:absolute;top:0;bottom:0;border-left:2px dashed var(--warn)}
 .bar .t::before{left:70%}.bar .t::after{left:90%;border-color:var(--acc)}
 .bar.hot .t i{background:var(--acc)}
-.bar.hot b{color:var(--acc)}
+.bar.hot b{color:var(--acct)}
 .bar b{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
 .tag{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;padding:2px 9px;border-radius:99px;background:var(--soft);white-space:nowrap}
-.tag.ok{background:var(--oks);color:var(--ok)}.tag.w{background:var(--warns);color:var(--warn)}.tag.c{background:var(--accs);color:var(--acc)}.tag.k{background:var(--ink);color:var(--bg)}
+.tag.ok{background:var(--oks);color:var(--ok)}.tag.w{background:var(--warns);color:var(--warn)}.tag.c{background:var(--accs);color:var(--acct)}.tag.k{background:var(--ink);color:var(--bg)}
 .btn{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:8px;color:var(--ink);text-decoration:none}
 .btn:hover{border-color:var(--ink)}
 .btn.pri{background:var(--ink);color:var(--bg);border-color:var(--ink)}
@@ -81,7 +83,7 @@ svg text{font-family:system-ui,sans-serif}
 .chips{display:flex;gap:8px;flex-wrap:wrap}
 .chip{min-height:40px;padding:0 14px;border-radius:99px;border:1px solid var(--line);background:var(--panel);font-weight:500}
 .chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
-input[type=search]{font-size:16px;min-height:44px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel);width:100%}
+input[type=search]{font-size:16px;min-height:44px;padding:8px 12px;border-radius:10px;border:1px solid var(--field);background:var(--panel);width:100%}
 table{width:100%;border-collapse:collapse;font-size:15px}
 th{text-align:left;font-weight:600;color:var(--mute);font-size:14px;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:10px;border-bottom:1px solid var(--line);vertical-align:middle}
@@ -140,6 +142,7 @@ table{font-size:14px}dl.kv{grid-template-columns:minmax(0,1fr)}}
   <span class="pill" id="hNet"><span class="dot" id="hDot"></span><span id="hNetT">Đang kết nối…</span></span>
   <span class="pill hide-s mono" id="hH">#–</span>
   <span class="pill hide-s" id="hUpd">–</span>
+  <span class="pill" title="Server console chưa có đăng nhập; chỉ mở trên 127.0.0.1 hoặc sau SSO">Chưa có đăng nhập SSO</span>
   <button class="tb" id="bPause" aria-pressed="false" title="Tạm dừng cập nhật (P)"><span id="bPauseT">Tạm dừng</span></button>
 </header>
 
@@ -221,10 +224,11 @@ table{font-size:14px}dl.kv{grid-template-columns:minmax(0,1fr)}}
 </section>
 
 <p class="note" id="foot">Console chỉ đọc. Số liệu đến từ các node qua get_metrics, get_node_info và get_blocks. Phím tắt: G rồi O/C/A/I/E/V/H để chuyển khu vực, / tìm block, P tạm dừng.</p>
+<p class="note" style="margin-top:8px"><button class="btn" id="bKeys" aria-pressed="true">Phím tắt một chữ: đang bật</button> <span class="mute">Tắt nếu bạn dùng phần mềm đọc màn hình hoặc nhập bằng giọng nói.</span></p>
 </main>
 </div>
 
-<dialog id="dlg"><div class="dh"><h2 id="dlgT"></h2><button class="x" id="dlgX" aria-label="Đóng">×</button></div><div class="db" id="dlgB"></div></dialog>
+<dialog id="dlg" aria-labelledby="dlgT"><div class="dh"><h2 id="dlgT"></h2><button class="x" id="dlgX" aria-label="Đóng">×</button></div><div class="db" id="dlgB"></div></dialog>
 <div id="live" class="sr" aria-live="polite"></div>
 
 <script>
@@ -241,7 +245,7 @@ const ICON={
  ok:'<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="var(--ok)"/><path d="m4.5 8.2 2.3 2.3 4.7-4.8" stroke="#fff" stroke-width="2" fill="none"/></svg>',
  no:'<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="var(--acc)"/><path d="m5 5 6 6M11 5l-6 6" stroke="#fff" stroke-width="2"/></svg>'};
 const NAV=[['overview','Tổng quan','o','M3 3h6v6H3zM11 3h6v6h-6zM3 11h6v6H3zM11 11h6v6h-6z'],['consensus','Đồng thuận','c','M4 5h4v4H4zM12 11h4v4h-4zM8 7h2a2 2 0 0 1 2 2v4'],['agents','AI agent','a','M10 2v3M5 7h10v9H5zM8 11h.01M12 11h.01M8 14h4'],['incidents','Sự cố','i','M10 3 2 17h16zM10 8v4M10 14v.5'],['explorer','Tra cứu block','e','M9 4a5 5 0 1 0 0 10A5 5 0 0 0 9 4zM13 13l4 4'],['validators','Validator','v','M10 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM4 17c0-3 3-5 6-5s6 2 6 5'],['infra','Hạ tầng','h','M3 4h14v5H3zM3 11h14v5H3zM6 6.5h.01M6 13.5h.01']];
-const UI={view:'overview',paused:false,filter:'all',incSel:null,before:null,q:'',page:null};
+const UI={keys:true,view:'overview',paused:false,filter:'all',incSel:null,before:null,q:'',page:null};
 let D=null,lastOk=0;
 
 /* ---------- data ---------- */
@@ -259,7 +263,7 @@ function drawNav(){
   const pend=D?D.proposals.filter(p=>p.state==='awaiting-approval').length:0,openI=D?D.incidents.filter(x=>x.status!=='resolved').length:0;
   const badge={agents:pend||'',incidents:openI||''};
   $('nav').innerHTML=NAV.map(([k,l,,d],i)=>(i===0?'<div class="grp">Giám sát</div>':i===2?'<div class="grp">Quyết định</div>':i===4?'<div class="grp">Dữ liệu</div>':'')+
-   `<a href="#${k}" ${UI.view===k?'aria-current="page"':''}><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="${d}" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linejoin="round"/></svg>${l}<span class="n">${badge[k]??''}</span></a>`).join('');
+   `<a href="#${k}" ${UI.view===k?'aria-current="page"':''}><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="${d}" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linejoin="round"/></svg>${l}<span class="n" aria-hidden="true">${badge[k]??''}</span>${badge[k]?`<span class="sr">, ${badge[k]} cần chú ý</span>`:''}</a>`).join('');
 }
 function go(v){if(!NAV.some(n=>n[0]===v))v='overview';UI.view=v;
   for(const n of NAV)$('v-'+n[0]).hidden=n[0]!==v;
@@ -373,7 +377,7 @@ async function loadBlocks(){
   try{
     const qs=UI.before!=null?`?before=${UI.before}&limit=20`:'?limit=20';
     const page=await getJSON('api/v1/blocks'+qs);if(seq!==blkSeq)return;
-    UI.page=page;drawBlocks();
+    UI.page=page;keepFocus(drawBlocks);
   }catch(e){if(seq!==blkSeq)return;$('blkT').innerHTML=`<tr><td colspan="7" class="empty">Không đọc được block: ${esc(e.message)}</td></tr>`}
 }
 // Digits up to the chain's height are a height; anything else is searched as
@@ -409,7 +413,13 @@ function vInfra(){
   $('layers').innerHTML=L.map(([k,s,t])=>`<li><span class="tag ${s}">${s==='ok'?'Có':'Chưa có'}</span><span class="grow"><b>${esc(k)}</b><br><span class="mute" style="font-size:14px">${esc(t)}</span></span></li>`).join('');
   $('caps').innerHTML=D.nodes.filter(x=>x.reachable&&x.mempool_capacity).map(x=>{const p=x.mempool_size/x.mempool_capacity*100;return`<div class="bar ${p>=70?'hot':''}"><span>${esc(x.name)}</span><span class="t"><i style="width:${Math.max(1,Math.min(100,p))}%"></i></span><b>${p.toFixed(p<1?1:0)}%</b></div>`}).join('')||'<p class="mute">Không đọc được node nào.</p>';
 }
-function render(){
+// The page redraws every 2 s. Redrawing replaces the focused button or row,
+// so remember what had focus and put it back on its replacement.
+const FK=['data-f','data-inc','data-h'];
+function fkey(el){if(!el||el===document.body)return null;if(el.id)return'#'+CSS.escape(el.id);if(el.matches('nav.side a'))return`nav.side a[href="${CSS.escape(el.getAttribute('href'))}"]`;for(const a of FK)if(el.hasAttribute(a))return`${el.tagName.toLowerCase()}[${a}="${CSS.escape(el.getAttribute(a))}"]`;return null}
+function keepFocus(fn){const ae=document.activeElement,k=fkey(ae);fn();if(k&&!document.contains(ae)&&!$('dlg').open)document.querySelector(k)?.focus({preventScroll:true})}
+function render(){keepFocus(draw)}
+function draw(){
   header();drawNav();
   ({overview:vOverview,consensus:vConsensus,agents:vAgents,incidents:vIncidents,explorer:()=>{if(UI.before==null&&!UI.q)loadBlocks();else drawBlocks()},validators:vValidators,infra:vInfra})[UI.view]();
 }
@@ -421,16 +431,19 @@ document.addEventListener('click',e=>{
   else if(t.dataset.inc){UI.incSel=t.dataset.inc;vIncidents()}
   else if(t.dataset.h)openBlock(t.dataset.h);
 });
-document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('tr[data-h]'))openBlock(e.target.dataset.h)});
+document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.target.matches('tr[data-h]')){e.preventDefault();openBlock(e.target.dataset.h)}});
 $('dlgX').onclick=()=>$('dlg').close();
 $('pgP').onclick=()=>{const b=UI.page?.blocks;if(b?.length){UI.before=b[b.length-1].height;loadBlocks()}};
 $('pgN').onclick=()=>{const b=UI.page?.blocks;if(b?.length){const nb=b[0].height+21;UI.before=nb>UI.page.height?null:nb;loadBlocks()}};
 $('bTop').onclick=()=>{UI.before=null;UI.q='';$('q').value='';loadBlocks()};
 $('q').addEventListener('input',e=>{UI.q=e.target.value;const v=UI.q.trim();clearTimeout(UI.qTimer);if(isHeight(v)){UI.before=+v+1;UI.qTimer=setTimeout(loadBlocks,250)}else if(!v){UI.before=null;loadBlocks()}else drawBlocks()});
 $('bPause').onclick=()=>{UI.paused=!UI.paused;$('bPause').setAttribute('aria-pressed',UI.paused);$('bPauseT').textContent=UI.paused?'Tiếp tục':'Tạm dừng';if(!UI.paused)refresh()};
+function toggleKeys(){UI.keys=!UI.keys;$('bKeys').setAttribute('aria-pressed',UI.keys);$('bKeys').textContent='Phím tắt một chữ: '+(UI.keys?'đang bật':'đang tắt');try{localStorage.setItem('console.keys',UI.keys?'1':'0')}catch{}}
+$('bKeys').onclick=toggleKeys;
+try{if(localStorage.getItem('console.keys')==='0')toggleKeys()}catch{}
 let gk=0;
 addEventListener('keydown',e=>{
-  if(e.target.matches('input')||e.ctrlKey||e.metaKey||e.altKey||$('dlg').open)return;
+  if(!UI.keys||e.target.matches('input')||e.ctrlKey||e.metaKey||e.altKey||$('dlg').open)return;
   if(e.key==='/'){e.preventDefault();go('explorer');$('q').focus();return}
   if(e.key==='p'||e.key==='P'){$('bPause').click();return}
   if(e.key==='g'){gk=Date.now();return}
