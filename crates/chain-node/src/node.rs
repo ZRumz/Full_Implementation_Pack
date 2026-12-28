@@ -10,9 +10,9 @@ use chain_core::{
     Keypair, Transaction,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout_at};
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
@@ -48,6 +48,10 @@ pub struct NodeConfig {
     /// each slot it owns; the slot length comes from the genesis config.
     pub validator: Option<Keypair>,
     pub max_peers: usize,
+    /// Most inbound connections that may be open before they say `Hello`.
+    /// Further connections are closed at once, so a flood of silent sockets
+    /// cannot tie up tasks and memory.
+    pub max_pending_connections: usize,
     /// Directory to keep blocks in across restarts. `None` keeps them in
     /// memory only.
     pub data_dir: Option<PathBuf>,
@@ -62,6 +66,7 @@ impl NodeConfig {
             genesis,
             validator: None,
             max_peers: 32,
+            max_pending_connections: 64,
             data_dir: None,
         }
     }
@@ -87,6 +92,8 @@ struct Shared {
     /// Highest height any peer has claimed, reported in `NodeInfo`.
     best_peer_height: AtomicU64,
     max_peers: usize,
+    /// One permit per inbound connection that has not yet said `Hello`.
+    pending: Arc<Semaphore>,
     validator: Option<Address>,
     slot_ms: u64,
     started_ms: u64,
@@ -122,6 +129,7 @@ impl Node {
             next_peer_id: AtomicU64::new(1),
             best_peer_height: AtomicU64::new(0),
             max_peers: cfg.max_peers,
+            pending: Arc::new(Semaphore::new(cfg.max_pending_connections)),
             validator: cfg.validator.as_ref().map(Keypair::address),
             slot_ms,
             started_ms: now_ms(),
@@ -135,10 +143,20 @@ impl Node {
         shared.spawn(async move {
             loop {
                 match listener.accept().await {
-                    Ok((stream, addr)) => {
-                        let s2 = s.clone();
-                        s.spawn(async move { s2.run_connection(stream, addr).await });
-                    }
+                    Ok((stream, addr)) => match s.pending.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            let s2 = s.clone();
+                            s.spawn(
+                                async move { s2.run_connection(stream, addr, Some(permit)).await },
+                            );
+                        }
+                        Err(_) => {
+                            // Too many sockets waiting to say hello: close
+                            // this one at once.
+                            debug!(%addr, "too many pending connections; refusing");
+                            drop(stream);
+                        }
+                    },
                     Err(e) => warn!(error = %e, "accept failed"),
                 }
             }
@@ -265,7 +283,7 @@ impl Shared {
                     Ok(stream) => {
                         backoff = Duration::from_millis(200);
                         match stream.peer_addr() {
-                            Ok(addr) => s.clone().run_connection(stream, addr).await,
+                            Ok(addr) => s.clone().run_connection(stream, addr, None).await,
                             Err(e) => debug!(%target, error = %e, "no peer address"),
                         }
                     }
@@ -277,7 +295,14 @@ impl Shared {
         });
     }
 
-    async fn run_connection(self: Arc<Self>, stream: TcpStream, addr: SocketAddr) {
+    /// Serve one connection. `pending` is the slot an inbound connection
+    /// holds until it says `Hello`; outbound dials pass `None`.
+    async fn run_connection(
+        self: Arc<Self>,
+        stream: TcpStream,
+        addr: SocketAddr,
+        mut pending: Option<OwnedSemaphorePermit>,
+    ) {
         let _ = stream.set_nodelay(true);
         let (mut rd, mut wr) = stream.into_split();
         let (tx, mut rx) = mpsc::channel::<Message>(PEER_QUEUE);
@@ -299,11 +324,14 @@ impl Shared {
         }
 
         let mut peer_id: Option<u64> = None;
+        // One deadline for the whole handshake, not one per read: a client
+        // that keeps sending read-only requests must still say `Hello` in time.
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
         loop {
             let read = if peer_id.is_some() {
                 read_message(&mut rd).await
             } else {
-                match timeout(HANDSHAKE_TIMEOUT, read_message(&mut rd)).await {
+                match timeout_at(deadline, read_message(&mut rd)).await {
                     Ok(r) => r,
                     Err(_) => {
                         debug!(%addr, "handshake timed out");
@@ -350,6 +378,8 @@ impl Shared {
                 ) => match self.on_hello(addr, version, genesis, height, &tx) {
                     Some(id) => {
                         peer_id = Some(id);
+                        // Handshake done: the slot goes back to the pool.
+                        pending.take();
                         true
                     }
                     None => false,

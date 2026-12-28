@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use chain_core::{Address, GenesisConfig, GovAction, GovVote, Keypair, Transaction};
-use chain_node::protocol::{read_message, write_message, Message};
+use chain_node::protocol::{read_message, write_message, Message, PROTOCOL_VERSION};
 use chain_node::{Node, NodeConfig};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, Instant};
@@ -205,6 +205,52 @@ async fn clients_can_read_and_submit_but_not_gossip_before_hello() {
     // peer gossip before hello closes the connection; the tx is not taken
     assert!(read_message(&mut s).await.is_err());
     assert_eq!(a.metrics().mempool_size, 0);
+}
+
+#[tokio::test]
+async fn pending_connections_are_capped_and_freed_by_hello() {
+    let mut cfg = NodeConfig::new(any_port(), genesis(3));
+    cfg.max_pending_connections = 1;
+    let a = Node::start(cfg).await.unwrap();
+
+    // The first socket takes the only pending slot. The node opens with Hello.
+    let mut s1 = TcpStream::connect(a.local_addr()).await.unwrap();
+    let genesis_hash = match read_message(&mut s1).await.unwrap() {
+        Message::Hello { genesis, .. } => genesis,
+        other => panic!("expected hello, got {other:?}"),
+    };
+
+    // A second socket that has not said hello is closed without a reply.
+    let mut s2 = TcpStream::connect(a.local_addr()).await.unwrap();
+    assert!(
+        read_message(&mut s2).await.is_err(),
+        "a connection over the pending limit must be closed"
+    );
+
+    // Say hello. Asking for node info on the same socket gets an answer only
+    // after the hello was handled, so the slot is free by then.
+    write_message(
+        &mut s1,
+        &Message::Hello {
+            version: PROTOCOL_VERSION,
+            genesis: genesis_hash,
+            height: 0,
+        },
+    )
+    .await
+    .unwrap();
+    write_message(&mut s1, &Message::GetNodeInfo).await.unwrap();
+    assert!(matches!(
+        read_message(&mut s1).await.unwrap(),
+        Message::NodeInfo { .. }
+    ));
+
+    // The slot went back to the pool, so a new socket is served.
+    let mut s3 = TcpStream::connect(a.local_addr()).await.unwrap();
+    assert!(matches!(
+        read_message(&mut s3).await.unwrap(),
+        Message::Hello { .. }
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
