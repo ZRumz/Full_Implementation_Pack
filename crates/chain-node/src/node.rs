@@ -494,10 +494,14 @@ impl Shared {
         }
         let h = block.header.height;
         self.note_peer_height(h);
-        let result = self.import(&mut self.chain(), block.clone());
+        let result = {
+            let mut chain = self.chain();
+            self.import(&mut chain, block.clone())
+        };
         match result {
-            Ok(ImportOutcome::Known) => {}
-            Ok(outcome) => {
+            Ok((ImportOutcome::Known, _)) => {}
+            Ok((outcome, changed)) => {
+                self.persist_from(changed);
                 debug!(height = h, ?outcome, "imported gossiped block");
                 // Side-chain blocks are passed on too: peers need them to
                 // apply fork choice themselves.
@@ -526,31 +530,42 @@ impl Shared {
             return;
         };
         let mut last = first;
-        let mut chain = self.chain();
-        for (i, block) in blocks.into_iter().enumerate() {
-            let hash = block.hash();
-            last = block.header.height;
-            match self.import(&mut chain, block) {
-                Ok(_) => {
-                    self.seen().insert(hash);
-                }
-                Err(ChainError::UnknownParent) if i == 0 && first > 1 => {
-                    // The fork point is further back: ask for an earlier
-                    // window.
-                    drop(chain);
-                    let _ = reply.try_send(Message::GetBlocks {
-                        from: first.saturating_sub(MAX_BLOCKS_PER_REPLY as u64).max(1),
-                        limit: MAX_BLOCKS_PER_REPLY,
-                    });
-                    return;
-                }
-                Err(e) => {
-                    warn!(height = last, error = %e, "sync: rejected block");
-                    return;
+        let mut changed: Option<u64> = None;
+        let mut outcome = Ok(());
+        {
+            let mut chain = self.chain();
+            for (i, block) in blocks.into_iter().enumerate() {
+                let hash = block.hash();
+                last = block.header.height;
+                match self.import(&mut chain, block) {
+                    Ok((_, c)) => {
+                        changed = lower_from(changed, c);
+                        self.seen().insert(hash);
+                    }
+                    Err(e) => {
+                        outcome = Err((i, e));
+                        break;
+                    }
                 }
             }
         }
-        drop(chain);
+        // Blocks that were imported are stored even if a later one failed.
+        self.persist_from(changed);
+        match outcome {
+            Ok(()) => {}
+            Err((0, ChainError::UnknownParent)) if first > 1 => {
+                // The fork point is further back: ask for an earlier window.
+                let _ = reply.try_send(Message::GetBlocks {
+                    from: first.saturating_sub(MAX_BLOCKS_PER_REPLY as u64).max(1),
+                    limit: MAX_BLOCKS_PER_REPLY,
+                });
+                return;
+            }
+            Err((_, e)) => {
+                warn!(height = last, error = %e, "sync: rejected block");
+                return;
+            }
+        }
         // The reply may stop short of the peer's tip because of the count or
         // byte cap, so keep asking while a peer has claimed a higher height.
         // Each request starts after `last`, so this always moves forward.
@@ -562,26 +577,33 @@ impl Shared {
         }
     }
 
-    /// Import `block` and, when it changes the canonical branch, write the
-    /// changed part of that branch to the block store.
-    fn import(&self, chain: &mut Chain, block: Block) -> Result<ImportOutcome, ChainError> {
+    /// Import `block` into `chain`. Returns the outcome and, when the
+    /// canonical branch changed, the lowest height that changed. Nothing is
+    /// written here: the caller stores the change with [`Self::persist_from`]
+    /// after releasing the chain lock, so disk I/O never stalls imports.
+    fn import(
+        &self,
+        chain: &mut Chain,
+        block: Block,
+    ) -> Result<(ImportOutcome, Option<u64>), ChainError> {
         let before = chain.height();
         let outcome = chain.import_block(block)?;
-        self.persist(chain, before, outcome);
-        Ok(outcome)
+        let changed = match outcome {
+            ImportOutcome::Extended => Some(chain.height()),
+            // `depth` blocks from height `before + 1 - depth` were replaced.
+            ImportOutcome::Reorg { depth } => Some((before + 1).saturating_sub(depth).max(1)),
+            ImportOutcome::Known | ImportOutcome::SideChain => None,
+        };
+        Ok((outcome, changed))
     }
 
-    /// Bring the store in line with the canonical branch after an import
-    /// that started at height `before`.
-    fn persist(&self, chain: &Chain, before: u64, outcome: ImportOutcome) {
-        let Some(store) = &self.store else { return };
-        let from = match outcome {
-            ImportOutcome::Extended => chain.height(),
-            // `depth` blocks from height `before + 1 - depth` were replaced.
-            ImportOutcome::Reorg { depth } => (before + 1).saturating_sub(depth).max(1),
-            ImportOutcome::Known | ImportOutcome::SideChain => return,
+    /// Bring the block store in line with the canonical branch, from
+    /// `changed` up. The caller must not hold the chain lock.
+    fn persist_from(&self, changed: Option<u64>) {
+        let (Some(store), Some(from)) = (&self.store, changed) else {
+            return;
         };
-        if let Err(e) = store.save_canonical(chain, from) {
+        if let Err(e) = store.save_canonical(&self.chain, from) {
             warn!(from, error = %e, "could not store blocks");
         }
     }
@@ -612,7 +634,7 @@ impl Shared {
         loop {
             tick.tick().await;
             let now = now_ms();
-            let block = {
+            let (block, height) = {
                 let mut chain = self.chain();
                 let slot = chain.slot_at(now);
                 if slot <= last_slot || slot <= chain.tip().header.slot {
@@ -631,13 +653,12 @@ impl Shared {
                     continue;
                 }
                 last_slot = slot;
-                let before = chain.height();
-                let block = chain.produce_block(&kp, now);
-                if block.is_ok() {
-                    self.persist(&chain, before, ImportOutcome::Extended);
-                }
-                block
+                (chain.produce_block(&kp, now), chain.height())
             };
+            // Stored after the chain lock is released, like imports.
+            if block.is_ok() {
+                self.persist_from(Some(height));
+            }
             match block {
                 Ok(block) => {
                     info!(
@@ -699,4 +720,13 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The lower of two optional changed heights; `None` means nothing changed.
+fn lower_from(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
 }
